@@ -1,4 +1,6 @@
 import sys
+import asyncio
+import difflib
 import random
 import re
 import time
@@ -19,7 +21,7 @@ from PyQt5.QtWidgets import (
     QFontComboBox, QComboBox, QCheckBox, QInputDialog, QMessageBox,
     QDoubleSpinBox, QScrollArea
 )
-from PyQt5.QtCore import Qt, QTimer, QRectF
+from PyQt5.QtCore import Qt, QTimer, QRectF, QThread, pyqtSignal
 from PyQt5.QtGui import (
     QPainter, QColor, QFont, QFontMetrics, QPen, QPainterPath, QTransform
 )
@@ -45,11 +47,136 @@ DEFAULT_PLAYERS = {
 # ==================== 歌词搜索引擎 ====================
 class LyricSearchEngine:
     HEADERS = {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+        'Referer': 'https://music.163.com/'
     }
 
     @staticmethod
-    def search_netease(song_name, artist=""):
+    def _empty_result(error="", duration=0):
+        return {
+            'ok': False,
+            'lrc': '',
+            'tlyric': '',
+            'text': '',
+            'duration': duration,
+            'song_id': None,
+            'matched_title': '',
+            'matched_artist': '',
+            'error': error or "未找到歌词"
+        }
+
+    @staticmethod
+    def _ok_result(lrc, tlyric, duration, lyric_mode='original', song_id=None,
+                   matched_title='', matched_artist=''):
+        text = build_display_lrc(lrc, tlyric, lyric_mode)
+        if not text.strip():
+            return LyricSearchEngine._empty_result("歌词为空", duration)
+        return {
+            'ok': True,
+            'lrc': lrc or '',
+            'tlyric': tlyric or '',
+            'text': text,
+            'duration': duration or 0,
+            'song_id': song_id,
+            'matched_title': matched_title,
+            'matched_artist': matched_artist,
+            'error': ''
+        }
+
+    @staticmethod
+    def _normalize(value):
+        value = (value or '').lower()
+        value = re.sub(r'[\s\-_·・.。:：,，/\\|]+', '', value)
+        return value
+
+    @staticmethod
+    def _artist_names(song):
+        artists = song.get('artists') or song.get('ar') or []
+        names = []
+        for artist in artists:
+            name = artist.get('name') if isinstance(artist, dict) else str(artist)
+            if name:
+                names.append(name)
+        return names
+
+    @staticmethod
+    def _song_score(song, target_name, target_artist):
+        candidate_name = song.get('name', '')
+        target_name_n = LyricSearchEngine._normalize(target_name)
+        candidate_name_n = LyricSearchEngine._normalize(candidate_name)
+        if not target_name_n or not candidate_name_n:
+            name_score = 0
+        elif target_name_n == candidate_name_n:
+            name_score = 100
+        elif target_name_n in candidate_name_n or candidate_name_n in target_name_n:
+            name_score = 88
+        else:
+            name_score = int(difflib.SequenceMatcher(None, target_name_n, candidate_name_n).ratio() * 80)
+
+        target_artist_n = LyricSearchEngine._normalize(target_artist)
+        artist_names = LyricSearchEngine._artist_names(song)
+        artist_score = 0
+        if target_artist_n:
+            for name in artist_names:
+                name_n = LyricSearchEngine._normalize(name)
+                if target_artist_n == name_n:
+                    artist_score = max(artist_score, 40)
+                elif target_artist_n in name_n or name_n in target_artist_n:
+                    artist_score = max(artist_score, 30)
+                else:
+                    artist_score = max(artist_score, int(difflib.SequenceMatcher(None, target_artist_n, name_n).ratio() * 25))
+        return name_score + artist_score
+
+    @staticmethod
+    def search_netease(song_name, artist="", lyric_mode='original'):
+        last_error = ""
+        keyword = f"{song_name} {artist}".strip()
+        if not keyword:
+            return LyricSearchEngine._empty_result("缺少歌名")
+        for attempt in range(2):
+            try:
+                url = f"https://music.163.com/api/search/get?s={urllib.parse.quote(keyword)}&type=1&limit=20"
+                resp = requests.get(url, headers=LyricSearchEngine.HEADERS, timeout=8)
+                resp.encoding = 'utf-8'
+                resp.raise_for_status()
+                data = resp.json()
+                songs = data.get('result', {}).get('songs', [])
+                if not songs:
+                    return LyricSearchEngine._empty_result(f"网易云未找到「{keyword}」")
+                song = max(songs, key=lambda item: LyricSearchEngine._song_score(item, song_name, artist))
+                song_id = song.get('id')
+                if not song_id:
+                    return LyricSearchEngine._empty_result("网易云返回结果缺少歌曲 ID")
+                duration = song.get('duration', 0)
+                lyric_url = f"https://music.163.com/api/song/lyric?id={song_id}&lv=1&kv=1&tv=-1"
+                lrc_resp = requests.get(lyric_url, headers=LyricSearchEngine.HEADERS, timeout=8)
+                lrc_resp.encoding = 'utf-8'
+                lrc_resp.raise_for_status()
+                lrc_data = lrc_resp.json()
+                lrc = lrc_data.get('lrc', {}).get('lyric', '') or ''
+                tlyric = lrc_data.get('tlyric', {}).get('lyric', '') or ''
+                if not lrc.strip() and not tlyric.strip():
+                    return LyricSearchEngine._empty_result("网易云返回空歌词", duration)
+                matched_artist = " / ".join(LyricSearchEngine._artist_names(song))
+                return LyricSearchEngine._ok_result(
+                    lrc, tlyric, duration, lyric_mode,
+                    song_id=song_id,
+                    matched_title=song.get('name', ''),
+                    matched_artist=matched_artist
+                )
+            except Exception as e:
+                last_error = str(e)
+                if attempt == 0:
+                    time.sleep(0.3)
+        return LyricSearchEngine._empty_result(f"网易云歌词获取失败：{last_error}")
+
+    @staticmethod
+    def _legacy_pair_to_result(pair, lyric_mode='original'):
+        lrc, tlyric, duration = pair
+        return LyricSearchEngine._ok_result(lrc, tlyric, duration, lyric_mode) if (lrc or tlyric) else LyricSearchEngine._empty_result("歌词获取失败", duration)
+
+    @staticmethod
+    def search_netease_legacy(song_name, artist=""):
         try:
             keyword = f"{song_name} {artist}".strip()
             url = f"http://music.163.com/api/search/get?s={urllib.parse.quote(keyword)}&type=1&limit=1"
@@ -118,23 +245,630 @@ class LyricSearchEngine:
             return None, None, 0
 
     @staticmethod
-    def search(song_name, artist="", source="网易云", trans_only=False):
+    def search(song_name, artist="", source="网易云", lyric_mode='original'):
         if source == "网易云":
-            lrc, tlyric, duration = LyricSearchEngine.search_netease(song_name, artist)
+            return LyricSearchEngine.search_netease(song_name, artist, lyric_mode)
         elif source == "QQ音乐":
-            lrc, tlyric, duration = LyricSearchEngine.search_qq(song_name, artist)
+            return LyricSearchEngine._legacy_pair_to_result(
+                LyricSearchEngine.search_qq(song_name, artist), lyric_mode)
         elif source == "酷狗":
-            lrc, tlyric, duration = LyricSearchEngine.search_kugou(song_name, artist)
+            return LyricSearchEngine._legacy_pair_to_result(
+                LyricSearchEngine.search_kugou(song_name, artist), lyric_mode)
         else:
-            return None, 0
+            return LyricSearchEngine._empty_result("未知歌词源")
 
-        if trans_only and tlyric and tlyric.strip():
-            return tlyric, duration
-        if lrc and lrc.strip():
-            return lrc, duration
-        if tlyric and tlyric.strip():
-            return tlyric, duration
-        return None, duration
+# ==================== 后台任务 ====================
+class LyricFetchWorker(QThread):
+    result_ready = pyqtSignal(dict)
+
+    def __init__(self, song, artist, source, lyric_mode, context=None, parent=None):
+        super().__init__(parent)
+        self.song = song
+        self.artist = artist
+        self.source = source
+        self.lyric_mode = lyric_mode
+        self.context = context or {}
+
+    def run(self):
+        result = LyricSearchEngine.search(self.song, self.artist, self.source, self.lyric_mode)
+        result['requested_song'] = self.song
+        result['requested_artist'] = self.artist
+        result['source'] = self.source
+        result['lyric_mode'] = self.lyric_mode
+        result['context'] = self.context
+        self.result_ready.emit(result)
+
+
+class NeteaseMediaSessionWorker(QThread):
+    snapshot_ready = pyqtSignal(dict)
+    error = pyqtSignal(str)
+
+    def __init__(self, interval_ms=500, parent=None):
+        super().__init__(parent)
+        self.interval_ms = interval_ms
+        self._running = True
+        self._webdb_path = None
+        self._history_identity = None
+        self._history_paused_since_ms = None
+        self._history_pause_accumulated_ms = 0
+        self._history_position_ms = None
+        self._memory_pid = None
+        self._memory_handle = None
+        self._memory_progress_addr = None
+        self._memory_scan_at_ms = 0
+        self._memory_track_identity = None
+        self._last_memory_position_ms = None
+        self._last_memory_seen_ms = 0
+        self._memory_dynamic_until_ms = 0
+        self._memory_static_count = 0
+        self._memory_effective_playing = False
+        self._session_clock_track_identity = None
+        self._session_clock_start_ms = None
+        self._session_clock_position_ms = 0
+
+    def stop(self):
+        self._running = False
+        self._close_memory_handle()
+
+    def _reset_memory_progress_state(self):
+        self._last_memory_position_ms = None
+        self._last_memory_seen_ms = 0
+        self._memory_dynamic_until_ms = 0
+        self._memory_static_count = 0
+        self._memory_effective_playing = False
+
+    def _reset_session_clock(self, track_identity, now_ms, position_ms=0, playing=False):
+        self._session_clock_track_identity = track_identity
+        self._session_clock_position_ms = max(0, int(position_ms or 0))
+        self._session_clock_start_ms = (
+            now_ms - self._session_clock_position_ms if playing else None
+        )
+
+    def _sync_session_clock(self, position_ms, now_ms, playing):
+        self._session_clock_position_ms = max(0, int(position_ms or 0))
+        self._session_clock_start_ms = (
+            now_ms - self._session_clock_position_ms if playing else None
+        )
+
+    def _session_clock_progress(self, playing, duration_ms, now_ms):
+        if playing:
+            if self._session_clock_start_ms is None:
+                self._session_clock_start_ms = now_ms - self._session_clock_position_ms
+            position_ms = max(0, int(now_ms - self._session_clock_start_ms))
+        else:
+            if self._session_clock_start_ms is not None:
+                self._session_clock_position_ms = max(
+                    0, int(now_ms - self._session_clock_start_ms))
+                self._session_clock_start_ms = None
+            position_ms = self._session_clock_position_ms
+        if duration_ms > 0:
+            position_ms = min(position_ms, duration_ms)
+        self._session_clock_position_ms = position_ms
+        return {
+            'position_ms': position_ms,
+            'position_source': 'sessionClock'
+        }
+
+    @staticmethod
+    def _td_ms(value):
+        if not value:
+            return 0
+        return max(0, int(value.total_seconds() * 1000))
+
+    @staticmethod
+    def _is_netease_source(source):
+        source = (source or '').lower()
+        tokens = ('cloudmusic', 'netease', 'orpheus', 'neteasecloudmusic')
+        return any(token in source for token in tokens)
+
+    @staticmethod
+    def _datetime_ms(value):
+        if not value:
+            return 0
+        try:
+            if getattr(value, 'year', 0) < 1970:
+                return 0
+            return int(value.timestamp() * 1000)
+        except Exception:
+            return 0
+
+    @staticmethod
+    def _history_artist_names(track):
+        artists = track.get('artists') or track.get('ar') or []
+        names = []
+        for artist in artists:
+            if isinstance(artist, dict):
+                name = artist.get('name')
+            else:
+                name = str(artist)
+            if name:
+                names.append(name)
+        return names
+
+    @staticmethod
+    def _same_media_track(title, artist, track):
+        title_n = LyricSearchEngine._normalize(title)
+        track_title_n = LyricSearchEngine._normalize(track.get('name', ''))
+        if not title_n or not track_title_n:
+            return False
+        if title_n != track_title_n and title_n not in track_title_n and track_title_n not in title_n:
+            return False
+        artist_n = LyricSearchEngine._normalize(artist)
+        if not artist_n:
+            return True
+        for name in NeteaseMediaSessionWorker._history_artist_names(track):
+            name_n = LyricSearchEngine._normalize(name)
+            if artist_n == name_n or artist_n in name_n or name_n in artist_n:
+                return True
+        return False
+
+    def _find_webdb_path(self):
+        if self._webdb_path and os.path.exists(self._webdb_path):
+            return self._webdb_path
+        local_app = os.environ.get('LOCALAPPDATA') or ''
+        candidates = [
+            os.path.join(local_app, 'NetEase', 'CloudMusic', 'Library', 'webdb.dat'),
+            os.path.join(local_app, 'Netease', 'CloudMusic', 'Library', 'webdb.dat'),
+        ]
+        for path in candidates:
+            if os.path.exists(path):
+                self._webdb_path = path
+                return path
+        return None
+
+    def _netease_history_progress(self, title, artist, playing, now_ms=None):
+        path = self._find_webdb_path()
+        if not path:
+            return None
+        if now_ms is None:
+            now_ms = int(time.time() * 1000)
+        try:
+            import sqlite3
+            conn = sqlite3.connect(f'file:{path}?mode=ro', uri=True, timeout=0.5)
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(
+                'select playtime, id, jsonStr from historyTracks '
+                'order by playtime desc limit 30'
+            ).fetchall()
+            conn.close()
+        except Exception:
+            return None
+
+        for row in rows:
+            try:
+                track = json.loads(row['jsonStr'] or '{}')
+            except Exception:
+                continue
+            if not self._same_media_track(title, artist, track):
+                continue
+            playtime = int(row['playtime'] or 0)
+            duration_ms = int(track.get('duration') or 0)
+            if playtime <= 0:
+                continue
+            if duration_ms > 0 and now_ms - playtime > duration_ms + 600000:
+                continue
+
+            identity = f"{row['id']}:{playtime}"
+            if identity != self._history_identity:
+                self._history_identity = identity
+                self._history_paused_since_ms = None if playing else now_ms
+                self._history_pause_accumulated_ms = 0
+                self._history_position_ms = None
+
+            if playing:
+                if self._history_paused_since_ms is not None:
+                    self._history_pause_accumulated_ms += max(0, now_ms - self._history_paused_since_ms)
+                    self._history_paused_since_ms = None
+                position_ms = now_ms - playtime - self._history_pause_accumulated_ms
+            else:
+                if self._history_paused_since_ms is None:
+                    self._history_paused_since_ms = now_ms
+                position_ms = self._history_paused_since_ms - playtime - self._history_pause_accumulated_ms
+
+            position_ms = max(0, int(position_ms))
+            if duration_ms > 0:
+                if playing and position_ms > duration_ms:
+                    position_ms %= duration_ms
+                else:
+                    position_ms = min(position_ms, duration_ms)
+            self._history_position_ms = position_ms
+            return {
+                'position_ms': position_ms,
+                'duration_ms': duration_ms,
+                'song_id': str(row['id']),
+                'position_source': 'historyTracks',
+                'history_start_ms': playtime
+            }
+        return None
+
+    def _netease_history_progress_by_id(self, song_id, playing=True, now_ms=None):
+        if not song_id:
+            return None
+        path = self._find_webdb_path()
+        if not path:
+            return None
+        if now_ms is None:
+            now_ms = int(time.time() * 1000)
+        try:
+            import sqlite3
+            conn = sqlite3.connect(f'file:{path}?mode=ro', uri=True, timeout=0.5)
+            conn.row_factory = sqlite3.Row
+            row = conn.execute(
+                'select playtime, id, jsonStr from historyTracks where id = ?',
+                (str(song_id),)
+            ).fetchone()
+            conn.close()
+        except Exception:
+            return None
+        if not row:
+            return None
+        try:
+            track = json.loads(row['jsonStr'] or '{}')
+        except Exception:
+            track = {}
+        playtime = int(row['playtime'] or 0)
+        duration_ms = int(track.get('duration') or 0)
+        if playtime <= 0:
+            return None
+        if duration_ms > 0 and now_ms - playtime > duration_ms + 600000:
+            return None
+
+        identity = f"{row['id']}:{playtime}"
+        if identity != self._history_identity:
+            self._history_identity = identity
+            self._history_paused_since_ms = None if playing else now_ms
+            self._history_pause_accumulated_ms = 0
+            self._history_position_ms = None
+
+        if playing:
+            if self._history_paused_since_ms is not None:
+                self._history_pause_accumulated_ms += max(0, now_ms - self._history_paused_since_ms)
+                self._history_paused_since_ms = None
+            position_ms = now_ms - playtime - self._history_pause_accumulated_ms
+        else:
+            if self._history_paused_since_ms is None:
+                self._history_paused_since_ms = now_ms
+            position_ms = self._history_paused_since_ms - playtime - self._history_pause_accumulated_ms
+
+        position_ms = max(0, int(position_ms))
+        if duration_ms > 0:
+            if playing and position_ms > duration_ms:
+                position_ms %= duration_ms
+            else:
+                position_ms = min(position_ms, duration_ms)
+        self._history_position_ms = position_ms
+        return {
+            'position_ms': position_ms,
+            'duration_ms': duration_ms,
+            'song_id': str(row['id']),
+            'position_source': 'historyTracksById',
+            'history_start_ms': playtime
+        }
+
+    def _close_memory_handle(self):
+        if not self._memory_handle:
+            return
+        try:
+            import ctypes
+            ctypes.WinDLL('kernel32', use_last_error=True).CloseHandle(self._memory_handle)
+        except Exception:
+            pass
+        self._memory_pid = None
+        self._memory_handle = None
+        self._memory_progress_addr = None
+
+    @staticmethod
+    def _memory_winapi():
+        import ctypes
+        from ctypes import wintypes
+        kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+
+        class MODULEENTRY32W(ctypes.Structure):
+            _fields_ = [
+                ('dwSize', wintypes.DWORD),
+                ('th32ModuleID', wintypes.DWORD),
+                ('th32ProcessID', wintypes.DWORD),
+                ('GlblcntUsage', wintypes.DWORD),
+                ('ProccntUsage', wintypes.DWORD),
+                ('modBaseAddr', ctypes.c_void_p),
+                ('modBaseSize', wintypes.DWORD),
+                ('hModule', ctypes.c_void_p),
+                ('szModule', wintypes.WCHAR * 256),
+                ('szExePath', wintypes.WCHAR * 260),
+            ]
+
+        kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+        kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+        kernel32.Module32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(MODULEENTRY32W)]
+        kernel32.Module32FirstW.restype = wintypes.BOOL
+        kernel32.Module32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(MODULEENTRY32W)]
+        kernel32.Module32NextW.restype = wintypes.BOOL
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.ReadProcessMemory.argtypes = [
+            wintypes.HANDLE, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)
+        ]
+        kernel32.ReadProcessMemory.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        return ctypes, wintypes, kernel32, MODULEENTRY32W
+
+    @staticmethod
+    def _find_pattern(data, pattern):
+        limit = len(data) - len(pattern) + 1
+        for idx in range(max(0, limit)):
+            for offset, expected in enumerate(pattern):
+                if expected is not None and data[idx + offset] != expected:
+                    break
+            else:
+                return idx
+        return -1
+
+    def _cloudmusic_module(self, pid):
+        ctypes, wintypes, kernel32, MODULEENTRY32W = self._memory_winapi()
+        TH32CS_SNAPMODULE = 0x00000008
+        TH32CS_SNAPMODULE32 = 0x00000010
+        invalid_handle = ctypes.c_void_p(-1).value
+        snap = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid)
+        if snap == invalid_handle:
+            return None
+        try:
+            module = MODULEENTRY32W()
+            module.dwSize = ctypes.sizeof(module)
+            ok = kernel32.Module32FirstW(snap, ctypes.byref(module))
+            while ok:
+                if (module.szModule or '').lower() == 'cloudmusic.dll':
+                    return {
+                        'base': int(module.modBaseAddr or 0),
+                        'size': int(module.modBaseSize or 0),
+                        'path': module.szExePath
+                    }
+                ok = kernel32.Module32NextW(snap, ctypes.byref(module))
+        finally:
+            kernel32.CloseHandle(snap)
+        return None
+
+    def _read_memory_double(self, handle, address):
+        try:
+            import ctypes
+            import struct
+            kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+            buf = (ctypes.c_ubyte * 8)()
+            read = ctypes.c_size_t()
+            ok = kernel32.ReadProcessMemory(
+                handle, ctypes.c_void_p(address), buf, 8, ctypes.byref(read)
+            )
+            if not ok or read.value != 8:
+                return None
+            value = struct.unpack('<d', bytes(buf))[0]
+            if not math.isfinite(value):
+                return None
+            return value
+        except Exception:
+            return None
+
+    @staticmethod
+    def _valid_memory_seconds(seconds, duration_ms=0):
+        if seconds is None or seconds < 0:
+            return False
+        if duration_ms and seconds * 1000 > duration_ms + 10000:
+            return False
+        return seconds < 24 * 3600
+
+    def _scan_memory_progress_source(self, duration_ms=0, now_ms=None):
+        if now_ms is None:
+            now_ms = int(time.time() * 1000)
+        if now_ms - self._memory_scan_at_ms < 2500:
+            return None
+        self._memory_scan_at_ms = now_ms
+        try:
+            import psutil
+            import struct
+        except Exception:
+            return None
+
+        ctypes, wintypes, kernel32, MODULEENTRY32W = self._memory_winapi()
+        PROCESS_QUERY_INFORMATION = 0x0400
+        PROCESS_VM_READ = 0x0010
+        pattern = [
+            0xf2, 0x0f, 0x11, 0x3d,
+            None, None, None, None,
+            0xf2, 0x0f, 0x11, 0x35
+        ]
+
+        for process in psutil.process_iter(['pid', 'name']):
+            if (process.info.get('name') or '').lower() != 'cloudmusic.exe':
+                continue
+            pid = process.info['pid']
+            module = self._cloudmusic_module(pid)
+            if not module or not module.get('path') or not os.path.exists(module['path']):
+                continue
+            try:
+                with open(module['path'], 'rb') as f:
+                    module_bytes = f.read()
+            except Exception:
+                continue
+            idx = self._find_pattern(module_bytes, pattern)
+            if idx < 0:
+                continue
+            relative = struct.unpack_from('<i', module_bytes, idx + 4)[0]
+            progress_addr = module['base'] + idx + 8 + relative
+            handle = kernel32.OpenProcess(
+                PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, False, pid
+            )
+            if not handle:
+                continue
+            seconds = self._read_memory_double(handle, progress_addr)
+            if self._valid_memory_seconds(seconds, duration_ms):
+                self._close_memory_handle()
+                self._memory_pid = pid
+                self._memory_handle = handle
+                self._memory_progress_addr = progress_addr
+                return seconds
+            kernel32.CloseHandle(handle)
+        return None
+
+    def _netease_memory_progress(self, duration_ms=0, now_ms=None):
+        if now_ms is None:
+            now_ms = int(time.time() * 1000)
+        if self._memory_handle and self._memory_progress_addr:
+            seconds = self._read_memory_double(self._memory_handle, self._memory_progress_addr)
+            if self._valid_memory_seconds(seconds, duration_ms):
+                return {
+                    'position_ms': max(0, int(seconds * 1000)),
+                    'position_source': 'cloudmusicMemory'
+                }
+        seconds = self._scan_memory_progress_source(duration_ms, now_ms)
+        if self._valid_memory_seconds(seconds, duration_ms):
+            return {
+                'position_ms': max(0, int(seconds * 1000)),
+                'position_source': 'cloudmusicMemory'
+            }
+        return None
+
+    def _memory_progress_trust(self, position_ms, now_ms, smtc_playing):
+        if position_ms is None:
+            return False, bool(smtc_playing)
+
+        previous_position = self._last_memory_position_ms
+        previous_seen = self._last_memory_seen_ms
+        trusted = False
+        effective_playing = bool(smtc_playing)
+
+        if previous_position is not None and previous_seen:
+            delta_ms = position_ms - previous_position
+            elapsed_ms = max(1, now_ms - previous_seen)
+            moved_forward = delta_ms >= 250
+            seeked = abs(delta_ms) >= 1500
+            plausible_clock = moved_forward and delta_ms <= max(5000, elapsed_ms + 2500)
+
+            if plausible_clock or seeked:
+                self._memory_static_count = 0
+                self._memory_dynamic_until_ms = now_ms + 3000
+                self._memory_effective_playing = plausible_clock or bool(smtc_playing)
+                trusted = True
+            else:
+                self._memory_static_count += 1
+                trusted = (
+                    now_ms <= self._memory_dynamic_until_ms and
+                    (not smtc_playing or self._memory_static_count <= 2)
+                )
+                self._memory_effective_playing = bool(smtc_playing) and self._memory_static_count <= 2
+
+            effective_playing = self._memory_effective_playing or (
+                bool(smtc_playing) and trusted and self._memory_static_count <= 2
+            )
+
+        self._last_memory_position_ms = position_ms
+        self._last_memory_seen_ms = now_ms
+        return trusted, effective_playing
+
+    async def _build_snapshot(self, manager, playback_status_cls):
+        sessions = list(manager.get_sessions() or [])
+        session = None
+        for candidate in sessions:
+            if self._is_netease_source(candidate.source_app_user_model_id):
+                session = candidate
+                break
+        if session is None:
+            current = manager.get_current_session()
+            if current and self._is_netease_source(current.source_app_user_model_id):
+                session = current
+        if session is None:
+            return {'available': False, 'reason': '未检测到网易云媒体会话'}
+
+        props = await session.try_get_media_properties_async()
+        timeline = session.get_timeline_properties()
+        playback = session.get_playback_info()
+        status = playback.playback_status if playback else None
+        title = (props.title if props else '') or ''
+        artist = (props.artist if props else '') or ''
+        duration_ms = self._td_ms(timeline.end_time) if timeline else 0
+        position_ms = self._td_ms(timeline.position) if timeline else 0
+        playing = status == playback_status_cls.PLAYING
+        position_source = 'smtc' if (duration_ms > 0 or position_ms > 0) else 'none'
+        now_ms = int(time.time() * 1000)
+        track_identity = f"{title}\0{artist}"
+        if track_identity != self._memory_track_identity:
+            self._memory_track_identity = track_identity
+            self._reset_memory_progress_state()
+            self._reset_session_clock(track_identity, now_ms, 0, playing)
+        if timeline and position_source == 'smtc' and playing:
+            last_updated_ms = self._datetime_ms(getattr(timeline, 'last_updated_time', None))
+            if last_updated_ms:
+                position_ms += max(0, now_ms - last_updated_ms)
+                if duration_ms > 0:
+                    position_ms = min(position_ms, duration_ms)
+
+        if title and (position_source == 'none' or duration_ms == 0):
+            history_progress = self._netease_history_progress(title, artist, playing, now_ms)
+            if history_progress:
+                if position_source == 'none':
+                    position_ms = history_progress['position_ms']
+                    position_source = history_progress['position_source']
+                if history_progress.get('duration_ms'):
+                    duration_ms = history_progress['duration_ms']
+
+        if title:
+            if position_source == 'none':
+                session_progress = self._session_clock_progress(playing, duration_ms, now_ms)
+                position_ms = session_progress['position_ms']
+                position_source = session_progress['position_source']
+            else:
+                self._sync_session_clock(position_ms, now_ms, playing)
+
+        if title:
+            memory_progress = self._netease_memory_progress(duration_ms, now_ms)
+            if memory_progress:
+                memory_position_ms = memory_progress['position_ms']
+                if duration_ms > 0:
+                    memory_position_ms = min(memory_position_ms, duration_ms)
+                memory_trusted, memory_playing = self._memory_progress_trust(
+                    memory_position_ms, now_ms, playing)
+                if memory_trusted:
+                    position_ms = memory_position_ms
+                    position_source = memory_progress['position_source']
+                    playing = bool(memory_playing)
+                    self._sync_session_clock(position_ms, now_ms, playing)
+
+        return {
+            'available': bool(title),
+            'source_app': session.source_app_user_model_id,
+            'title': title,
+            'artist': artist,
+            'position_ms': position_ms,
+            'duration_ms': duration_ms,
+            'playing': playing,
+            'position_source': position_source,
+            'status': int(status) if status is not None else None,
+            'reason': '' if title else '网易云媒体会话缺少标题'
+        }
+
+    async def _run_async(self):
+        try:
+            from winsdk.windows.media.control import (
+                GlobalSystemMediaTransportControlsSessionManager,
+                GlobalSystemMediaTransportControlsSessionPlaybackStatus
+            )
+            manager = await GlobalSystemMediaTransportControlsSessionManager.request_async()
+        except Exception as e:
+            self.error.emit(f"媒体会话初始化失败：{e}")
+            return
+
+        while self._running:
+            try:
+                snapshot = await self._build_snapshot(
+                    manager, GlobalSystemMediaTransportControlsSessionPlaybackStatus)
+                self.snapshot_ready.emit(snapshot)
+            except Exception as e:
+                self.snapshot_ready.emit({'available': False, 'reason': f'媒体会话读取失败：{e}'})
+            await asyncio.sleep(self.interval_ms / 1000)
+
+    def run(self):
+        try:
+            asyncio.run(self._run_async())
+        except Exception as e:
+            self.error.emit(f"媒体会话线程异常：{e}")
 
 # ==================== 抓取器 ====================
 class LyricFetcher:
@@ -186,19 +920,31 @@ class LyricFetcher:
     
 
     @staticmethod
-    def fetch_and_set(panel):
+    def fetch_and_set(panel, song=None, artist=None, position_ms=None,
+                      duration_ms=None, auto=False, force=False):
         panel.status.setText("状态：正在获取当前播放...")
         QApplication.processEvents()
-        player_name = panel.player_combo.currentText()
-        players = panel.players
-        print(f"DEBUG: 播放器={player_name}, 配置={players.get(player_name)}")
-        pid = LyricFetcher.get_player_pid(player_name, players)
-        print(f"DEBUG: PID={pid}")
-        song = None
-        artist = None
-        if pid:
-            song, artist = LyricFetcher.get_song_from_title(pid, player_name, players)
+        source = panel.source_combo.currentText()
+        snapshot = getattr(panel, 'media_snapshot', {}) or {}
+        if source == "网易云" and not song and snapshot.get('available'):
+            song = snapshot.get('title') or ''
+            artist = snapshot.get('artist') or ''
+            position_ms = snapshot.get('position_ms', position_ms)
+            duration_ms = snapshot.get('duration_ms', duration_ms)
+
         if not song:
+            player_name = panel.player_combo.currentText()
+            players = panel.players
+            print(f"DEBUG: 播放器={player_name}, 配置={players.get(player_name)}")
+            pid = LyricFetcher.get_player_pid(player_name, players)
+            print(f"DEBUG: PID={pid}")
+            if pid:
+                song, artist = LyricFetcher.get_song_from_title(pid, player_name, players)
+
+        if not song:
+            if auto:
+                panel.status.setText("状态：未检测到当前歌曲，继续监听...")
+                return
             text, ok = QInputDialog.getText(
                 panel, "手动输入",
                 "未能自动获取歌曲信息\n请输入 歌名 - 歌手：",
@@ -214,17 +960,11 @@ class LyricFetcher:
             else:
                 panel.status.setText("状态：已取消")
                 return
-        source = panel.source_combo.currentText()
-        trans_only = panel.trans_check.isChecked()
-        panel.status.setText(f"状态：从{source}搜索「{song}」...")
-        QApplication.processEvents()
-        lyric, duration = LyricSearchEngine.search(song, artist, source, trans_only)
-        if lyric:
-            panel.text_input.setPlainText(lyric)
-            panel.lyric_window.song_duration = duration
-            panel.status.setText(f"状态：已获取「{song}」的歌词 ")
-            if panel.auto_switch_check.isChecked():
-                panel.start()
+        panel.begin_lyric_fetch(
+            song, artist or '', auto=auto,
+            position_ms=position_ms, duration_ms=duration_ms,
+            force=force
+        )
 
 # ==================== 默认预设 ====================
 DEFAULT_PRESETS = {
@@ -258,7 +998,8 @@ def save_all_config(panel, presets, players):
             'glow_size': panel.glow_size_slider.value(),
             'glow_alpha': panel.glow_alpha_slider.value(),
             'loop': panel.loop_check.isChecked(),
-            'trans_only': panel.trans_check.isChecked(),
+            'trans_only': panel.lyric_mode_combo.currentData() == 'translation',
+            'lyric_mode': panel.lyric_mode_combo.currentData(),
             'mode': panel.mode_combo.currentData(),
             'font_family': panel.font_combo.currentFont().family(),
             'font_size': panel.font_size.value(),
@@ -293,27 +1034,183 @@ def save_all_config(panel, presets, players):
         json.dump(data, f, indent=2, ensure_ascii=False)
 
 # ==================== 解析 LRC ====================
-def parse_lrc(lrc_text):
-    lines = lrc_text.strip().split('\n')
+def format_lrc_time(ms):
+    ms = max(0, int(ms))
+    minutes = ms // 60000
+    seconds = (ms % 60000) / 1000
+    return f"{minutes:02d}:{seconds:05.2f}"
+
+
+def normalize_lyric_lines(text):
+    if text is None:
+        return []
+    if isinstance(text, (list, tuple)):
+        raw_lines = []
+        for item in text:
+            raw_lines.extend(str(item).splitlines())
+    else:
+        raw_lines = str(text).splitlines()
+    return [line.strip() for line in raw_lines if line and line.strip()]
+
+
+def parse_lrc_entries(lrc_text):
     result = []
-    pattern = re.compile(r'\[(\d+):(\d+(?:\.\d+)?)\](.*)')
-    for line in lines:
-        match = pattern.match(line.strip())
-        if match:
-            m = int(match.group(1))
-            s = float(match.group(2))
-            text = match.group(3).strip()
-            if text:
-                result.append((int((m*60+s)*1000), text))
-    result.sort(key=lambda x: x[0])
+    if not lrc_text:
+        return result
+    tag_pattern = re.compile(r'\[(\d+):(\d+(?:\.\d+)?)\]')
+    for raw_line in str(lrc_text).splitlines():
+        line = raw_line.strip()
+        matches = list(tag_pattern.finditer(line))
+        if not matches:
+            continue
+        text = line[matches[-1].end():].strip()
+        if not text or text.startswith('by:'):
+            continue
+        for match in matches:
+            minutes = int(match.group(1))
+            seconds = float(match.group(2))
+            result.append((int((minutes * 60 + seconds) * 1000), text))
+    result.sort(key=lambda item: item[0])
     return result
+
+
+def parse_lrc(lrc_text):
+    grouped = {}
+    for ms, text in parse_lrc_entries(lrc_text):
+        grouped.setdefault(ms, [])
+        if text not in grouped[ms]:
+            grouped[ms].append(text)
+    return [(ms, grouped[ms]) for ms in sorted(grouped)]
+
+
+def _entry_map(lrc_text):
+    result = {}
+    for ms, text in parse_lrc_entries(lrc_text):
+        if ms not in result and text:
+            result[ms] = text
+    return result
+
+
+def build_display_lrc(lrc_text, tlyric_text, lyric_mode='original'):
+    original = _entry_map(lrc_text)
+    translated = _entry_map(tlyric_text)
+    times = sorted(set(original) | set(translated))
+    output = []
+    for ms in times:
+        orig = original.get(ms, '')
+        trans = translated.get(ms, '')
+        if lyric_mode == 'translation':
+            lines = [trans or orig]
+        elif lyric_mode == 'bilingual':
+            lines = [orig] if orig else []
+            if trans and trans != orig:
+                lines.append(trans)
+        elif lyric_mode == 'smart':
+            lines = [trans or orig]
+        else:
+            lines = [orig or trans]
+        for line in normalize_lyric_lines(lines):
+            output.append(f"[{format_lrc_time(ms)}]{line}")
+    return "\n".join(output)
+
+
+def make_track_key(title, artist):
+    return f"{LyricSearchEngine._normalize(title)}|{LyricSearchEngine._normalize(artist)}"
+
+# ==================== 绘制工具 ====================
+def make_char_shakes(lines):
+    return [[{'x': 0, 'y': 0, 'target_x': 0, 'target_y': 0} for _ in line] for line in lines]
+
+
+def update_char_shakes(char_shakes, intensity):
+    for line in char_shakes:
+        for shake in line:
+            shake['target_x'] = random.randint(-intensity, intensity)
+            shake['target_y'] = random.randint(-intensity, intensity)
+            shake['x'] += (shake['target_x'] - shake['x']) * 0.3
+            shake['y'] += (shake['target_y'] - shake['y']) * 0.3
+
+
+def total_line_chars(lines):
+    return sum(len(line) for line in lines)
+
+
+def visible_lines_for_index(lines, char_index):
+    remaining = max(0, char_index)
+    visible = []
+    for line in lines:
+        take = min(len(line), remaining)
+        visible.append(line[:take])
+        remaining -= take
+    return visible
+
+
+def draw_lyric_lines(painter, lines, char_shakes, font, angle, color, stroke_color,
+                     stroke_width, mode, spacing, glow, glow_color, glow_size,
+                     glow_alpha, alpha=255):
+    lines = normalize_lyric_lines(lines)
+    if not lines:
+        return
+    font = QFont(font)
+    fm = QFontMetrics(font)
+    th = fm.height()
+    line_gap = th * 1.25
+    angle_rad = math.radians(angle)
+    shadow_c = QColor(stroke_color)
+    shadow_c.setAlpha(alpha)
+    text_c = QColor(color)
+    text_c.setAlpha(alpha)
+
+    for line_idx, line in enumerate(lines):
+        cursor = 0
+        base_y = line_idx * line_gap
+        shakes = char_shakes[line_idx] if line_idx < len(char_shakes) else []
+        for char_idx, ch in enumerate(line):
+            shake = shakes[char_idx] if char_idx < len(shakes) else {'x': 0, 'y': 0}
+            sx = shake.get('x', 0)
+            sy = shake.get('y', 0)
+            cw = fm.horizontalAdvance(ch)
+            ox = cursor * math.cos(angle_rad)
+            oy = base_y + cursor * math.sin(angle_rad)
+            if glow:
+                glow_c = QColor(glow_color)
+                glow_c.setAlpha(int(alpha * glow_alpha / 255))
+                path_glow = QPainterPath()
+                path_glow.addText(ox + sx, oy + sy + th / 3, font, ch)
+                painter.setPen(QPen(glow_c, glow_size))
+                painter.setBrush(Qt.NoBrush)
+                painter.drawPath(path_glow)
+
+            if mode == 'chinese':
+                path_shadow = QPainterPath()
+                path_shadow.addText(ox + sx + 3, oy + sy + 3 + th / 3, font, ch)
+                painter.setPen(Qt.NoPen)
+                painter.setBrush(shadow_c)
+                painter.drawPath(path_shadow)
+
+                path_text = QPainterPath()
+                path_text.addText(ox + sx, oy + sy + th / 3, font, ch)
+                painter.setPen(Qt.NoPen)
+                painter.setBrush(text_c)
+                painter.drawPath(path_text)
+            else:
+                fill_c = QColor(text_c)
+                if alpha < 255:
+                    fill_c.setAlpha(max(0, alpha - 150))
+                path = QPainterPath()
+                path.addText(ox + sx, oy + sy + th / 3, font, ch)
+                painter.setPen(QPen(shadow_c, stroke_width * 2, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+                painter.setBrush(fill_c)
+                painter.drawPath(path)
+            cursor += cw + spacing
+
 
 # ==================== 上一句残留 ====================
 class FadingLine:
     def __init__(self, text, font, x, y, angle, color, stroke_color,
                  stroke_width, mode, spacing, shake_intensity, fade_speed, rise_speed,
                  glow, glow_color, glow_size, glow_alpha, persp_transform=None):
-        self.text = text
+        self.lines = normalize_lyric_lines(text)
         self.font = font
         self.x = x
         self.y = y
@@ -335,79 +1232,27 @@ class FadingLine:
         else:
             self.persp_transform = persp_transform
         self.alpha = 255
-        self.char_shakes = [{'x': 0, 'y': 0, 'target_x': 0, 'target_y': 0} for _ in text]
+        self.char_shakes = make_char_shakes(self.lines)
 
     def update(self):
         self.alpha = max(0, self.alpha - self.fade_speed)
         self.y -= self.rise_speed
-        for s in self.char_shakes:
-            s['target_x'] = random.randint(-self.shake_intensity, self.shake_intensity)
-            s['target_y'] = random.randint(-self.shake_intensity, self.shake_intensity)
-            s['x'] += (s['target_x'] - s['x']) * 0.3
-            s['y'] += (s['target_y'] - s['y']) * 0.3
+        update_char_shakes(self.char_shakes, self.shake_intensity)
         return self.alpha > 0
 
     def draw(self, painter):
-        if self.alpha <= 0:
+        if self.alpha <= 0 or not self.lines:
             return
         painter.save()
         if self.persp_transform and not self.persp_transform.isIdentity():
             painter.setTransform(self.persp_transform, True)
         painter.translate(self.x, self.y)
-        font = QFont(self.font)
-        fm = QFontMetrics(font)
-        th = fm.height()
-        angle_rad = math.radians(self.angle)
-        shadow_c = QColor(self.stroke_color)
-        shadow_c.setAlpha(self.alpha)
-        text_c = QColor(self.color)
-        text_c.setAlpha(self.alpha)
-
-        cursor = 0
-        for ch in self.text:
-            cw = fm.horizontalAdvance(ch)
-            ox = cursor * math.cos(angle_rad)
-            oy = cursor * math.sin(angle_rad)
-
-            # 发光
-            if self.glow:
-                glow_c = QColor(self.glow_color)
-                glow_c.setAlpha(int(self.alpha * self.glow_alpha / 255))
-                path_glow = QPainterPath()
-                path_glow.addText(ox, oy + th/3, font, ch)
-                pen = QPen()
-                pen.setColor(glow_c)
-                pen.setWidthF(self.glow_size)
-                painter.setPen(pen)
-                painter.setBrush(Qt.NoBrush)
-                painter.drawPath(path_glow)
-
-            # 阴影
-            if self.mode == 'chinese':
-                # 中文阴影
-                path = QPainterPath()
-                path.addText(ox + 3, oy + 3 + th/3, font, ch)
-                painter.setPen(Qt.NoPen)
-                painter.setBrush(shadow_c)
-                painter.drawPath(path)
-                path = QPainterPath()
-                path.addText(ox, oy + th/3, font, ch)
-                painter.setPen(Qt.NoPen)
-                painter.setBrush(text_c)
-                painter.drawPath(path)
-            else:
-                # 英文描边淡出：描边保持，填充变透明
-                fill_c = QColor(text_c)
-                fill_c.setAlpha(max(0, self.alpha - 150))
-                path = QPainterPath()
-                path.addText(ox, oy + th/3, font, ch)
-                pen = QPen()
-                pen.setColor(shadow_c)
-                pen.setWidthF(self.stroke_width * 2)
-                painter.setPen(pen)
-                painter.setBrush(fill_c)
-                painter.drawPath(path)
-            cursor += cw + self.spacing
+        draw_lyric_lines(
+            painter, self.lines, self.char_shakes, self.font, self.angle,
+            self.color, self.stroke_color, self.stroke_width, self.mode,
+            self.spacing, self.glow, self.glow_color, self.glow_size,
+            self.glow_alpha, self.alpha
+        )
         painter.restore()
 
 # ==================== 歌词悬浮窗 ====================
@@ -429,13 +1274,20 @@ class LyricWindow(QMainWindow):
         self.glow = True; self.glow_color = QColor("#d8a523")
         self.glow_size = 4; self.glow_alpha = 82
         self.loop = True; self.song_duration = 0; self.start_delay = 0
-        self.full_text = ""; self.char_index = 0
+        self.full_text = ""; self.full_lines = []; self.char_index = 0
         self.x = 500; self.y = 300; self.angle = 0
         self.char_timer = QTimer(self); self.char_timer.timeout.connect(self.show_next_char)
         self.shake_timer = QTimer(self); self.shake_timer.timeout.connect(self.update_shake)
         self.lyric_timeline = []; self.current_line = 0
         self.line_timer = QTimer(self); self.line_timer.timeout.connect(self.check_lyric_time)
         self.start_time = 0; self.char_shakes = []
+        self.use_external_sync = False
+        self.external_position_ms = None
+        self.external_playing = True
+        self.last_external_position_ms = None
+        self.last_external_duration_ms = 0
+        self.last_external_seen_at_ms = 0
+        self.external_stall_count = 0
         self.fading_lines = []
         self.fade_timer = QTimer(self); self.fade_timer.timeout.connect(self.update_fading)
         self.fade_timer.start(30)
@@ -459,32 +1311,43 @@ class LyricWindow(QMainWindow):
         
 
     def init_char_shakes(self):
-        self.char_shakes = [{'x': 0, 'y': 0, 'target_x': 0, 'target_y': 0} for _ in self.full_text]
+        self.char_shakes = make_char_shakes(self.full_lines)
+
+    def _set_current_lines(self, lines):
+        self.full_lines = normalize_lyric_lines(lines)
+        self.full_text = "\n".join(self.full_lines)
+        self.init_char_shakes()
+
+    def _current_total_chars(self):
+        return total_line_chars(self.full_lines)
 
     def start_lyric(self, text, font, color, stroke_color, stroke_width,
                     angle_min, angle_max, margin_time, max_interval, max_duration,
                     mode, spacing, shake_intensity, shake_speed,
                     fade_speed, rise_speed, glow, glow_color, glow_size, glow_alpha,
-                    start_delay=0):
+                    start_delay=0, start_position_ms=None, external_sync=False):
         self.start_delay = start_delay
         if self.start_delay > 0:
-            self.full_text = ""; self.char_index = 0
+            self.full_text = ""; self.full_lines = []; self.char_index = 0
             self.lyric_timeline = []; self.update()
             QTimer.singleShot(int(self.start_delay * 1000),
                 lambda: self._actually_start(text, font, color, stroke_color, stroke_width,
                     angle_min, angle_max, margin_time, max_interval, max_duration,
                     mode, spacing, shake_intensity, shake_speed,
-                    fade_speed, rise_speed, glow, glow_color, glow_size, glow_alpha))
+                    fade_speed, rise_speed, glow, glow_color, glow_size, glow_alpha,
+                    start_position_ms, external_sync))
             return
         self._actually_start(text, font, color, stroke_color, stroke_width,
             angle_min, angle_max, margin_time, max_interval, max_duration,
             mode, spacing, shake_intensity, shake_speed,
-            fade_speed, rise_speed, glow, glow_color, glow_size, glow_alpha)
+            fade_speed, rise_speed, glow, glow_color, glow_size, glow_alpha,
+            start_position_ms, external_sync)
 
     def _actually_start(self, text, font, color, stroke_color, stroke_width,
                         angle_min, angle_max, margin_time, max_interval, max_duration,
                         mode, spacing, shake_intensity, shake_speed,
-                        fade_speed, rise_speed, glow, glow_color, glow_size, glow_alpha):
+                        fade_speed, rise_speed, glow, glow_color, glow_size, glow_alpha,
+                        start_position_ms=None, external_sync=False):
         self.font = font
         self.text_color = color
         self.stroke_color = stroke_color
@@ -504,6 +1367,13 @@ class LyricWindow(QMainWindow):
         self.glow_color = glow_color
         self.glow_size = glow_size
         self.glow_alpha = glow_alpha
+        self.use_external_sync = external_sync
+        self.external_position_ms = max(0, int(start_position_ms)) if start_position_ms is not None else None
+        self.external_playing = True
+        self.last_external_position_ms = self.external_position_ms
+        self.last_external_duration_ms = 0
+        self.last_external_seen_at_ms = time.time() * 1000 if self.external_position_ms is not None else 0
+        self.external_stall_count = 0
 
         self.lyric_timeline = parse_lrc(text)
         self.fading_lines = []
@@ -517,9 +1387,8 @@ class LyricWindow(QMainWindow):
                     break
 
         if not self.lyric_timeline:
-            self.full_text = text
+            self._set_current_lines(text)
             self.char_index = 0
-            self.init_char_shakes()
             self.place_randomly()
             self.char_timer.start(50)
             self.shake_timer.start(self.shake_speed)
@@ -527,11 +1396,13 @@ class LyricWindow(QMainWindow):
 
         self.current_line = 0
         self.char_index = 0
-        self.full_text = ""
+        self._set_current_lines([])
         self.update()
 
-        # 根据跳过量调整起始时间
-        if self._skip_seconds > 0:
+        if start_position_ms is not None:
+            self.start_time = time.time() * 1000 - start_position_ms
+            self.seek_to_position(start_position_ms, force=True)
+        elif self._skip_seconds > 0:
             real_elapsed = time.time() - self._song_end_time
             self.start_time = time.time() * 1000 - real_elapsed * 1000
             self._skip_seconds = 0
@@ -539,6 +1410,137 @@ class LyricWindow(QMainWindow):
             self.start_time = 0
 
         self.line_timer.start(50)
+
+    def _line_char_speed(self, line_index):
+        if line_index + 1 < len(self.lyric_timeline):
+            next_time = self.lyric_timeline[line_index + 1][0]
+            current_time = self.lyric_timeline[line_index][0]
+            interval = next_time - current_time
+            if interval > self.max_interval:
+                interval = self.max_duration
+            else:
+                interval = max(10, interval - self.margin_time)
+        else:
+            interval = self.max_duration
+        char_count = max(1, total_line_chars(self.lyric_timeline[line_index][1]))
+        return max(10, int(interval / char_count))
+
+    def _position_from_start_time(self, now_ms=None):
+        if self.start_time == 0:
+            return self.external_position_ms if self.external_position_ms is not None else 0
+        if now_ms is None:
+            now_ms = time.time() * 1000
+        return max(0, int(now_ms - self.start_time))
+
+    def _should_run_char_timer(self, position_ms=None):
+        return self.external_playing and not (self.use_external_sync and position_ms is not None)
+
+    def _start_line(self, line_index, position_ms=None, force=False):
+        if line_index < 0 or line_index >= len(self.lyric_timeline):
+            return
+        active_index = self.current_line - 1
+        speed = self._line_char_speed(line_index)
+        if not force and active_index == line_index:
+            if position_ms is not None:
+                elapsed_in_line = max(0, position_ms - self.lyric_timeline[line_index][0])
+                self.char_index = min(self._current_total_chars(), int(elapsed_in_line / speed))
+                if self._should_run_char_timer(position_ms) and self.char_index < self._current_total_chars():
+                    self.char_timer.start(speed)
+                else:
+                    self.char_timer.stop()
+                self.update()
+            return
+        if self.full_lines and self.char_index > 0:
+            fading = FadingLine(self.full_lines, self.font, self.x, self.y, self.angle,
+                self.text_color, self.stroke_color, self.stroke_width,
+                self.mode, self.spacing, self.shake_intensity,
+                self.fade_speed, self.rise_speed,
+                self.glow, self.glow_color, self.glow_size, self.glow_alpha,
+                self.persp_transform)
+            self.fading_lines.append(fading)
+        self._set_current_lines(self.lyric_timeline[line_index][1])
+        self.place_randomly()
+        if position_ms is None:
+            self.char_index = 0
+        else:
+            elapsed_in_line = max(0, position_ms - self.lyric_timeline[line_index][0])
+            self.char_index = min(self._current_total_chars(), int(elapsed_in_line / speed))
+        self.current_line = line_index + 1
+        if self._should_run_char_timer(position_ms) and self.char_index < self._current_total_chars():
+            self.char_timer.start(speed)
+        else:
+            self.char_timer.stop()
+        self.shake_timer.start(self.shake_speed)
+        self.update()
+
+    def seek_to_position(self, position_ms, force=False):
+        if not self.lyric_timeline:
+            return
+        line_index = -1
+        for idx, (line_time, _) in enumerate(self.lyric_timeline):
+            if line_time <= position_ms:
+                line_index = idx
+            else:
+                break
+        if line_index < 0:
+            self.current_line = 0
+            self.char_index = 0
+            self._set_current_lines([])
+            self.update()
+            return
+        self._start_line(line_index, position_ms=position_ms, force=force)
+
+    def set_external_position(self, position_ms, playing=True, duration_ms=0):
+        if position_ms is None:
+            return
+        now_ms = time.time() * 1000
+        try:
+            position_ms = max(0, int(position_ms))
+        except (TypeError, ValueError):
+            return
+        try:
+            duration_ms = max(0, int(duration_ms or 0))
+        except (TypeError, ValueError):
+            duration_ms = 0
+
+        previous_position = self.last_external_position_ms
+        inferred_position = self._position_from_start_time(now_ms)
+        stalled_position = (
+            bool(playing) and previous_position is not None and
+            abs(position_ms - previous_position) < 250
+        )
+        if stalled_position:
+            self.external_stall_count += 1
+        else:
+            self.external_stall_count = 0
+
+        self.use_external_sync = True
+        self.external_position_ms = position_ms
+        self.external_playing = bool(playing)
+        if duration_ms:
+            self.song_duration = duration_ms
+        self.last_external_position_ms = position_ms
+        self.last_external_duration_ms = duration_ms
+        self.last_external_seen_at_ms = now_ms
+
+        # Some NetEase sessions expose title/status but keep timeline at 0/0.
+        # Treat that as missing progress once local playback has already moved.
+        invalid_zero_timeline = (
+            self.external_playing and position_ms == 0 and duration_ms == 0 and
+            previous_position is not None and inferred_position > 800
+        )
+        if invalid_zero_timeline:
+            return
+
+        # If the reported position is unchanged while playing, keep the local
+        # clock running instead of repeatedly rewinding the visible characters.
+        if stalled_position and inferred_position >= position_ms:
+            return
+
+        self.start_time = now_ms - position_ms
+        if not self.external_playing:
+            self.char_timer.stop()
+        self.seek_to_position(position_ms)
     def compute_perspective(self):
         if not self.perspective_enabled:
             self.persp_transform = QTransform()
@@ -565,37 +1567,19 @@ class LyricWindow(QMainWindow):
         self.compute_perspective()
 
     def check_lyric_time(self):
-        if self.start_time == 0: self.start_time = time.time() * 1000
+        if self.use_external_sync and self.external_position_ms is not None:
+            if not self.external_playing:
+                return
+            if self.start_time == 0:
+                self.start_time = time.time() * 1000 - self.external_position_ms
+            self.seek_to_position(self._position_from_start_time())
+            return
+        if self.start_time == 0:
+            self.start_time = time.time() * 1000
         elapsed = time.time() * 1000 - self.start_time
         while (self.current_line < len(self.lyric_timeline) and
                self.lyric_timeline[self.current_line][0] <= elapsed):
-            if self.full_text and self.char_index > 0:
-                fading = FadingLine(self.full_text, self.font, self.x, self.y, self.angle,
-                    self.text_color, self.stroke_color, self.stroke_width,
-                    self.mode, self.spacing, self.shake_intensity,
-                    self.fade_speed, self.rise_speed,
-                    self.glow, self.glow_color, self.glow_size, self.glow_alpha,
-    self.persp_transform)
-                self.fading_lines.append(fading)
-            line_text = self.lyric_timeline[self.current_line][1]
-            self.full_text = line_text; self.char_index = 0
-            self.init_char_shakes(); self.place_randomly()
-            if self.current_line + 1 < len(self.lyric_timeline):
-                next_time = self.lyric_timeline[self.current_line + 1][0]
-                current_time = self.lyric_timeline[self.current_line][0]
-                interval = next_time - current_time
-                if interval > self.max_interval:
-                    char_count = len(line_text)
-                    calc_speed = max(10, int(self.max_duration / char_count)) if char_count > 0 else 50
-                else:
-                    interval -= self.margin_time
-                    char_count = len(line_text)
-                    calc_speed = max(10, int(interval / char_count)) if char_count > 0 else 50
-            else:
-                calc_speed = 10
-            self.char_timer.start(calc_speed)
-            self.shake_timer.start(self.shake_speed)
-            self.current_line += 1
+            self._start_line(self.current_line, position_ms=None, force=True)
         if self.current_line >= len(self.lyric_timeline):
             elapsed_total = time.time() * 1000 - self.start_time
 
@@ -614,7 +1598,7 @@ class LyricWindow(QMainWindow):
                 if elapsed_total >= self.song_duration:
                     self.current_line = 0
                     self.char_index = 0
-                    self.full_text = ""
+                    self._set_current_lines([])
                     self.start_time = time.time() * 1000
                     self.fading_lines = []
                     self.update()
@@ -627,7 +1611,7 @@ class LyricWindow(QMainWindow):
                     self.start_time = time.time() * 1000
                     self.current_line = 0
                     self.char_index = 0
-                    self.full_text = ""
+                    self._set_current_lines([])
                     self.lyric_timeline = []
                     print(f"歌曲实际播完，等待 {self.auto_switch_delay} 秒...")
 
@@ -637,18 +1621,14 @@ class LyricWindow(QMainWindow):
             
 
     def show_next_char(self):
-        if self.char_index < len(self.full_text):
+        if self.char_index < self._current_total_chars():
             self.char_index += 1; self.update()
         else:
             self.char_timer.stop()
 
     def update_shake(self):
         if not self.full_text or self.char_index == 0: return
-        for s in self.char_shakes:
-            s['target_x'] = random.randint(-self.shake_intensity, self.shake_intensity)
-            s['target_y'] = random.randint(-self.shake_intensity, self.shake_intensity)
-            s['x'] += (s['target_x'] - s['x']) * 0.3
-            s['y'] += (s['target_y'] - s['y']) * 0.3
+        update_char_shakes(self.char_shakes, self.shake_intensity)
         self.update()
 
     def update_fading(self):
@@ -658,56 +1638,32 @@ class LyricWindow(QMainWindow):
 
     def stop_lyric(self):
         self.char_timer.stop(); self.shake_timer.stop(); self.line_timer.stop()
-        self.full_text = ""; self.char_index = 0
+        self.full_text = ""; self.full_lines = []; self.char_index = 0
         self.lyric_timeline = []; self.current_line = 0
         self.fading_lines = []; self.char_shakes = []
+        self.use_external_sync = False
+        self.external_position_ms = None
+        self.last_external_position_ms = None
+        self.last_external_duration_ms = 0
+        self.last_external_seen_at_ms = 0
+        self.external_stall_count = 0
         self.update()
 
     def paintEvent(self, event):
         painter = QPainter(self); painter.setRenderHint(QPainter.Antialiasing)
         for f in self.fading_lines: f.draw(painter)
         if self.char_index == 0 or not self.full_text: return
-        draw_text = self.full_text[:self.char_index]
-        font = QFont(self.font); fm = QFontMetrics(font)
-        th = fm.height(); angle_rad = math.radians(self.angle)
+        visible_lines = visible_lines_for_index(self.full_lines, self.char_index)
         painter.save()
         if self.perspective_enabled:
             painter.setTransform(self.persp_transform, True)
         painter.translate(self.x, self.y)
-        if self.mode == 'chinese':
-            shadow_c = QColor(self.stroke_color); text_c = QColor(self.text_color)
-        else:
-            stroke_c = QColor(self.stroke_color); fill_c = QColor(self.text_color)
-        cursor = 0
-        for i, ch in enumerate(draw_text):
-            sx = self.char_shakes[i]['x'] if i < len(self.char_shakes) else 0
-            sy = self.char_shakes[i]['y'] if i < len(self.char_shakes) else 0
-            cw = fm.horizontalAdvance(ch)
-            ox = cursor * math.cos(angle_rad); oy = cursor * math.sin(angle_rad)
-            if self.glow:
-                glow_c = QColor(self.glow_color); gs = self.glow_size
-                gc = QColor(glow_c); gc.setAlpha(self.glow_alpha)
-                path_glow = QPainterPath()
-                path_glow.addText(ox + sx, oy + sy + th/3, font, ch)
-                pen_g = QPen(QColor(gc), gs)
-                painter.setPen(pen_g); painter.setBrush(Qt.NoBrush)
-                painter.drawPath(path_glow)
-            if self.mode == 'chinese':
-                path_shadow = QPainterPath()
-                path_shadow.addText(ox + sx + 3, oy + sy + 3 + th/3, font, ch)
-                painter.setPen(Qt.NoPen); painter.setBrush(shadow_c)
-                painter.drawPath(path_shadow)
-                path_text = QPainterPath()
-                path_text.addText(ox + sx, oy + sy + th/3, font, ch)
-                painter.setPen(Qt.NoPen); painter.setBrush(text_c)
-                painter.drawPath(path_text)
-            else:
-                path = QPainterPath()
-                path.addText(ox + sx, oy + sy + th/3, font, ch)
-                pen = QPen(stroke_c, self.stroke_width * 2, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
-                painter.setPen(pen); painter.setBrush(fill_c)
-                painter.drawPath(path)
-            cursor += cw + self.spacing
+        draw_lyric_lines(
+            painter, visible_lines, self.char_shakes, self.font, self.angle,
+            self.text_color, self.stroke_color, self.stroke_width, self.mode,
+            self.spacing, self.glow, self.glow_color, self.glow_size,
+            self.glow_alpha
+        )
         painter.restore()
 
     def keyPressEvent(self, event):
@@ -732,19 +1688,219 @@ class ControlPanel(QWidget):
             self.loop_check.setChecked(False)
             self.loop_check.blockSignals(False)
             self.lyric_window.loop = False
+            if self.media_snapshot.get('available'):
+                LyricFetcher.fetch_and_set(
+                    self, song=self.media_snapshot.get('title'),
+                    artist=self.media_snapshot.get('artist'),
+                    position_ms=self.media_snapshot.get('position_ms'),
+                    duration_ms=self.media_snapshot.get('duration_ms'),
+                    auto=True
+                )
 
     def on_auto_switch(self):
         self.status.setText("状态：检测到切歌，自动获取...")
         QApplication.processEvents()
-        # 清掉旧歌词，强制重新获取
-        self.text_input.clear()
-        self.lyric_window.stop_lyric()
-        LyricFetcher.fetch_and_set(self)
+        LyricFetcher.fetch_and_set(self, auto=True)
+
+    def lyric_mode(self):
+        return self.lyric_mode_combo.currentData() if hasattr(self, 'lyric_mode_combo') else 'original'
+
+    def on_media_snapshot(self, snapshot):
+        self.media_snapshot = snapshot or {}
+        if not self.media_snapshot.get('available'):
+            return
+        title = self.media_snapshot.get('title', '')
+        artist = self.media_snapshot.get('artist', '')
+        key = make_track_key(title, artist)
+        if not key.strip('|'):
+            return
+
+        if self.loaded_track_key == key:
+            self.lyric_window.set_external_position(
+                self.media_snapshot.get('position_ms', 0),
+                self.media_snapshot.get('playing', True),
+                self.media_snapshot.get('duration_ms', 0)
+            )
+
+        if key != self.current_track_key:
+            self.current_track_key = key
+            should_sync = (
+                self.source_combo.currentText() == "网易云" and
+                (self.auto_switch_check.isChecked() or self.player_sync_enabled)
+            )
+            if should_sync:
+                self.status.setText(f"状态：检测到「{title}」，正在同步歌词...")
+                LyricFetcher.fetch_and_set(
+                    self, song=title, artist=artist,
+                    position_ms=self.media_snapshot.get('position_ms'),
+                    duration_ms=self.media_snapshot.get('duration_ms'),
+                    auto=True
+                )
+
+    def on_media_error(self, message):
+        if not self.auto_switch_check.isChecked():
+            return
+        self.status.setText(f"状态：{message}")
+
+    @staticmethod
+    def _position_source_rank(source):
+        ranks = {
+            'cloudmusicMemory': 5,
+            'smtc': 4,
+            'historyTracksById': 4,
+            'historyTracks': 3,
+            'sessionClock': 1,
+            'none': 0,
+            None: 0
+        }
+        return ranks.get(source, 1)
+
+    def _latest_snapshot_for_key(self, key):
+        snapshot = self.media_snapshot or {}
+        if not snapshot.get('available'):
+            return None
+        snapshot_key = make_track_key(snapshot.get('title', ''), snapshot.get('artist', ''))
+        if snapshot_key != key:
+            return None
+        return snapshot
+
+    def _resolve_auto_start_position(self, key, context, result, duration_ms):
+        position_ms = int(context.get('position_ms') or 0)
+        duration_ms = int(duration_ms or context.get('duration_ms') or 0)
+        source = context.get('position_source') or 'context'
+        playing = (self.media_snapshot or {}).get('playing', True)
+
+        snapshot = self._latest_snapshot_for_key(key)
+        if snapshot:
+            latest_source = snapshot.get('position_source')
+            latest_position = int(snapshot.get('position_ms') or 0)
+            if self._position_source_rank(latest_source) >= self._position_source_rank(source):
+                position_ms = latest_position
+                source = latest_source or source
+            if snapshot.get('duration_ms'):
+                duration_ms = int(snapshot.get('duration_ms') or duration_ms)
+            playing = snapshot.get('playing', playing)
+
+        song_id = result.get('song_id')
+        if song_id and self.source_combo.currentText() == "网易云" and self.media_worker:
+            history_progress = self.media_worker._netease_history_progress_by_id(
+                song_id, playing=playing)
+            should_use_history = (
+                history_progress and (
+                    self._position_source_rank(history_progress.get('position_source')) > self._position_source_rank(source) or
+                    source in ('context', 'sessionClock', 'historyTracks', 'none', None)
+                )
+            )
+            if should_use_history:
+                position_ms = int(history_progress.get('position_ms') or position_ms)
+                source = history_progress.get('position_source') or source
+                if history_progress.get('duration_ms'):
+                    duration_ms = int(history_progress.get('duration_ms') or duration_ms)
+
+        if duration_ms > 0:
+            position_ms = min(max(0, position_ms), duration_ms)
+        else:
+            position_ms = max(0, position_ms)
+        return position_ms, duration_ms, source
+
+    def begin_lyric_fetch(self, song, artist='', auto=False,
+                          position_ms=None, duration_ms=None, force=False):
+        source = self.source_combo.currentText()
+        lyric_mode = self.lyric_mode()
+        key = make_track_key(song, artist)
+        if auto and key.strip('|'):
+            self.current_track_key = key
+        if not force and key in self.pending_track_keys:
+            return
+        if auto and not force and key == self.loaded_track_key:
+            playing = (self.media_snapshot or {}).get('playing', True)
+            self.lyric_window.set_external_position(position_ms or 0, playing, duration_ms or 0)
+            return
+
+        self.pending_track_keys.add(key)
+        context = {
+            'key': key,
+            'auto': auto,
+            'position_ms': position_ms or 0,
+            'duration_ms': duration_ms or 0,
+            'position_source': (self.media_snapshot or {}).get('position_source'),
+            'started_at': time.time()
+        }
+        worker = LyricFetchWorker(song, artist, source, lyric_mode, context, self)
+        worker.result_ready.connect(self.on_lyric_fetch_finished)
+        worker.finished.connect(worker.deleteLater)
+        self.fetch_workers.append(worker)
+        self.status.setText(f"状态：从{source}搜索「{song}」...")
+        worker.start()
+
+    def schedule_fetch_retry(self, result):
+        context = result.get('context', {})
+        key = context.get('key') or make_track_key(result.get('requested_song'), result.get('requested_artist'))
+        if not context.get('auto') or key != self.current_track_key:
+            return
+        attempts = self.fetch_retry_counts.get(key, 0)
+        if attempts >= 5:
+            self.status.setText(f"状态：歌词获取失败，已停止重试：{result.get('error')}")
+            return
+        self.fetch_retry_counts[key] = attempts + 1
+        delay_ms = min(30000, [2000, 5000, 10000, 20000, 30000][attempts])
+        song = result.get('requested_song', '')
+        artist = result.get('requested_artist', '')
+        self.status.setText(f"状态：歌词获取失败，{delay_ms // 1000}s 后重试：{result.get('error')}")
+        def retry_current_track():
+            if key != self.current_track_key:
+                return
+            self.begin_lyric_fetch(
+                song, artist, auto=True,
+                position_ms=(self.media_snapshot or {}).get('position_ms', 0),
+                duration_ms=(self.media_snapshot or {}).get('duration_ms', 0),
+                force=True
+            )
+        QTimer.singleShot(delay_ms, retry_current_track)
+
+    def on_lyric_fetch_finished(self, result):
+        worker = self.sender()
+        if worker in self.fetch_workers:
+            self.fetch_workers.remove(worker)
+        context = result.get('context', {})
+        key = context.get('key') or make_track_key(result.get('requested_song'), result.get('requested_artist'))
+        self.pending_track_keys.discard(key)
+
+        if context.get('auto') and key != self.current_track_key:
+            return
+
+        if not result.get('ok'):
+            self.schedule_fetch_retry(result)
+            return
+
+        duration = result.get('duration') or context.get('duration_ms') or 0
+        start_position_ms = context.get('position_ms') if context.get('auto') else None
+        start_source = context.get('position_source') or 'manual'
+        if context.get('auto'):
+            start_position_ms, duration, start_source = self._resolve_auto_start_position(
+                key, context, result, duration)
+        self.fetch_retry_counts.pop(key, None)
+        self.loaded_track_key = key
+        self.text_input.setPlainText(result.get('text', ''))
+        self.lyric_window.song_duration = duration
+        matched = result.get('matched_title') or result.get('requested_song')
+        if context.get('auto'):
+            self.status.setText(
+                f"状态：已获取「{matched}」的歌词，同步到 {start_position_ms // 1000}s（{start_source}）")
+        else:
+            self.status.setText(f"状态：已获取「{matched}」的歌词")
+        self.start(
+            start_position_ms=start_position_ms,
+            external_sync=bool(context.get('auto')),
+            duration_ms=duration
+        )
+
     def debug_info(self):
         w = self.lyric_window
         info = f"""
         === Debug Info ===
         auto_switch_enabled: {w.auto_switch_enabled}
+        player_sync_enabled: {self.player_sync_enabled}
         auto_switch_delay:   {w.auto_switch_delay}
         _song_finished:      {w._song_finished}
         _song_end_time:      {w._song_end_time}
@@ -752,6 +1908,8 @@ class ControlPanel(QWidget):
         song_duration:       {w.song_duration}
         loop:                {w.loop}
         current_line:        {w.current_line}
+        current_track_key:    {self.current_track_key}
+        loaded_track_key:     {self.loaded_track_key}
         timeline 长度:       {len(w.lyric_timeline)}
         start_time:          {w.start_time}
         elapsed:             {time.time() * 1000 - w.start_time if w.start_time > 0 else 0:.0f} ms
@@ -766,6 +1924,14 @@ class ControlPanel(QWidget):
         self.setWindowFlags(Qt.Window | Qt.WindowStaysOnTopHint)
         self.current_color = QColor("#fffeef"); self.current_stroke_color = QColor("#d8a523")
         self.current_glow_color = QColor("#d8a523")
+        self.media_snapshot = {}
+        self.current_track_key = None
+        self.loaded_track_key = None
+        self.player_sync_enabled = False
+        self.pending_track_keys = set()
+        self.fetch_retry_counts = {}
+        self.fetch_workers = []
+        self.media_worker = None
         all_data = load_all_config()
         self.presets = all_data['presets']; self.players = all_data.get('players', dict(DEFAULT_PLAYERS))
         settings = all_data['settings']
@@ -866,8 +2032,13 @@ class ControlPanel(QWidget):
         layout.addLayout(comp_layout)
         # 选项行
         options_row = QHBoxLayout()
-        self.trans_check = QCheckBox("获取翻译歌词(仅支持网易云词源)"); self.trans_check.setChecked(False)
-        options_row.addWidget(self.trans_check)
+        options_row.addWidget(QLabel("歌词："))
+        self.lyric_mode_combo = QComboBox()
+        self.lyric_mode_combo.addItem("原文", "original")
+        self.lyric_mode_combo.addItem("翻译", "translation")
+        self.lyric_mode_combo.addItem("双语", "bilingual")
+        self.lyric_mode_combo.addItem("有翻译则翻译", "smart")
+        options_row.addWidget(self.lyric_mode_combo)
         self.loop_check = QCheckBox("单曲循环"); self.loop_check.setChecked(True)
         self.loop_check.stateChanged.connect(self.on_loop_changed)
         options_row.addWidget(self.loop_check)
@@ -1081,7 +2252,11 @@ class ControlPanel(QWidget):
                 self.persp_x_slider.setValue(settings.get('persp_x_strength', 5))
                 self.persp_y_slider.setValue(settings.get('persp_y_strength', 30))
                 self.persp_comp_slider.setValue(settings.get('persp_compensation', 3))
-                self.trans_check.setChecked(settings.get('trans_only', False))
+                lyric_mode = settings.get('lyric_mode')
+                if not lyric_mode:
+                    lyric_mode = 'translation' if settings.get('trans_only', False) else 'original'
+                idx = self.lyric_mode_combo.findData(lyric_mode)
+                if idx >= 0: self.lyric_mode_combo.setCurrentIndex(idx)
                 idx = self.mode_combo.findData(settings.get('mode', 'chinese'))
                 if idx >= 0: self.mode_combo.setCurrentIndex(idx)
                 self.font_combo.setCurrentFont(QFont(settings.get('font_family', 'Microsoft YaHei')))
@@ -1114,6 +2289,11 @@ class ControlPanel(QWidget):
                 self.glow_color_btn.setStyleSheet(f"background-color:{self.current_glow_color.name()};")
                 self.auto_switch_check.setChecked(settings.get('auto_switch', False))
             except: pass
+
+        self.media_worker = NeteaseMediaSessionWorker()
+        self.media_worker.snapshot_ready.connect(self.on_media_snapshot)
+        self.media_worker.error.connect(self.on_media_error)
+        self.media_worker.start()
         
 
     def refresh_player_list(self):
@@ -1168,7 +2348,17 @@ class ControlPanel(QWidget):
         base_h = 700 if screen.height() <= 1080 else 900
         self.setFixedSize(int(500 * scale), int(base_h * scale))
 
-    def fetch_lyric(self): LyricFetcher.fetch_and_set(self)
+    def fetch_lyric(self):
+        sync_current_player = self.source_combo.currentText() == "网易云"
+        if sync_current_player:
+            self.player_sync_enabled = True
+            self.loop_check.blockSignals(True)
+            self.loop_check.setChecked(False)
+            self.loop_check.blockSignals(False)
+            self.lyric_window.loop = False
+        LyricFetcher.fetch_and_set(
+            self, auto=sync_current_player, force=sync_current_player
+        )
 
     def refresh_preset_list(self):
         self.preset_combo.blockSignals(True); self.preset_combo.clear()
@@ -1230,13 +2420,15 @@ class ControlPanel(QWidget):
         c = QColorDialog.getColor(self.current_stroke_color, self, "阴影/描边颜色")
         if c.isValid(): self.current_stroke_color = c; self.stroke_btn.setStyleSheet(f"background-color:{c.name()};")
 
-    def start(self):
+    def start(self, start_position_ms=None, external_sync=False, duration_ms=0):
         text = self.text_input.toPlainText().strip()
         if not text: self.status.setText("状态：请先输入歌词！"); return
         font = QFont(self.font_combo.currentFont().family(), self.font_size.value(), QFont.Bold)
         mode = self.mode_combo.currentData()
         self.lyric_window.loop = self.loop_check.isChecked()
-        delay = int(self.delay_combo.currentText().replace('s', ''))
+        if duration_ms:
+            self.lyric_window.song_duration = duration_ms
+        delay = 0 if external_sync else int(self.delay_combo.currentText().replace('s', ''))
         self.lyric_window.start_lyric(
             text, font, self.current_color, self.current_stroke_color,
             self.stroke_spin.value(), self.angle_min.value(), self.angle_max.value(),
@@ -1245,13 +2437,21 @@ class ControlPanel(QWidget):
             self.shake_speed_slider.value(), self.fade_speed_slider.value(),
             self.rise_speed_slider.value(), self.glow_check.isChecked(),
             self.current_glow_color, self.glow_size_slider.value(),
-            self.glow_alpha_slider.value(), start_delay=delay
+            self.glow_alpha_slider.value(), start_delay=delay,
+            start_position_ms=start_position_ms, external_sync=external_sync
         )
         self.status.setText(f"状态：正在播放... 模式：{mode}")
 
-    def stop(self): self.lyric_window.stop_lyric(); self.status.setText("状态：已停止")
+    def stop(self):
+        self.player_sync_enabled = False
+        self.lyric_window.stop_lyric(); self.status.setText("状态：已停止")
     def closeEvent(self, event):
         save_all_config(self, self.presets, self.players)
+        if self.media_worker:
+            self.media_worker.stop()
+            self.media_worker.wait(1500)
+        for worker in list(self.fetch_workers):
+            worker.wait(1500)
         self.lyric_window.close(); event.accept()
 
 if __name__ == "__main__":
