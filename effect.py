@@ -5,6 +5,26 @@ from PyQt5.QtWidgets import QApplication, QMainWindow
 from PyQt5.QtCore import Qt, QTimer
 from PyQt5.QtGui import QPainter, QColor, QFont, QFontMetrics, QPen, QPainterPath, QTransform
 
+
+def disable_windows_dwm_shadow(widget):
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        hwnd = wintypes.HWND(int(widget.winId()))
+        policy = ctypes.c_int(1)  # DWMNCRP_DISABLED
+        ctypes.windll.dwmapi.DwmSetWindowAttribute(
+            hwnd,
+            2,  # DWMWA_NCRENDERING_POLICY
+            ctypes.byref(policy),
+            ctypes.sizeof(policy),
+        )
+    except Exception:
+        pass
+
+
 LINES = [
     "我直接一个闪现接金身然后白给",
     "队友呢队友呢救一下啊",
@@ -89,10 +109,15 @@ class FadingLine:
 class TestWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
+        flags = Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool
+        no_shadow = getattr(Qt, 'NoDropShadowWindowHint', None)
+        if no_shadow is not None:
+            flags |= no_shadow
+        self.setWindowFlags(flags)
         self.setAttribute(Qt.WA_TranslucentBackground)
         screen = QApplication.primaryScreen().geometry()
         self.setGeometry(screen)
+        disable_windows_dwm_shadow(self)
         self.screen_w = screen.width()
         self.screen_h = screen.height()
 

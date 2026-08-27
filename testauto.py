@@ -23,10 +23,40 @@ from PyQt5.QtWidgets import (
 )
 from PyQt5.QtCore import Qt, QTimer, QRectF, QThread, pyqtSignal
 from PyQt5.QtGui import (
-    QPainter, QColor, QFont, QFontMetrics, QPen, QPainterPath, QTransform
+    QPainter, QColor, QFont, QFontMetrics, QPen, QPainterPath, QTransform, QIcon
 )
 
 CONFIG_FILE = "lyric_config.json"
+APP_ICON_FILE = "cutout.png"
+
+
+def resource_path(filename):
+    base_dir = getattr(sys, '_MEIPASS', os.path.abspath(os.path.dirname(__file__)))
+    return os.path.join(base_dir, filename)
+
+
+def app_icon():
+    path = resource_path(APP_ICON_FILE)
+    return QIcon(path) if os.path.exists(path) else QIcon()
+
+
+def disable_windows_dwm_shadow(widget):
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        hwnd = wintypes.HWND(int(widget.winId()))
+        policy = ctypes.c_int(1)  # DWMNCRP_DISABLED
+        ctypes.windll.dwmapi.DwmSetWindowAttribute(
+            hwnd,
+            2,  # DWMWA_NCRENDERING_POLICY
+            ctypes.byref(policy),
+            ctypes.sizeof(policy),
+        )
+    except Exception:
+        pass
 
 # ==================== 默认播放器配置 ====================
 DEFAULT_PLAYERS = {
@@ -52,42 +82,247 @@ class LyricSearchEngine:
     }
 
     @staticmethod
-    def _empty_result(error="", duration=0):
+    def _empty_result(error="", duration=0, song_id=None,
+                      matched_title='', matched_artist='', lyric_source=''):
         return {
             'ok': False,
             'lrc': '',
             'tlyric': '',
+            'klyric': '',
+            'romalrc': '',
             'text': '',
             'duration': duration,
-            'song_id': None,
-            'matched_title': '',
-            'matched_artist': '',
+            'song_id': song_id,
+            'matched_title': matched_title,
+            'matched_artist': matched_artist,
+            'lyric_source': lyric_source,
             'error': error or "未找到歌词"
         }
 
     @staticmethod
     def _ok_result(lrc, tlyric, duration, lyric_mode='original', song_id=None,
-                   matched_title='', matched_artist=''):
+                   matched_title='', matched_artist='', klyric='', romalrc='',
+                   lyric_source=''):
+        if LyricSearchEngine._looks_like_no_lyrics(lrc, tlyric):
+            return LyricSearchEngine._empty_result(
+                "纯音乐或暂无歌词", duration,
+                song_id=song_id,
+                matched_title=matched_title,
+                matched_artist=matched_artist,
+                lyric_source=lyric_source
+            )
         text = build_display_lrc(lrc, tlyric, lyric_mode)
         if not text.strip():
-            return LyricSearchEngine._empty_result("歌词为空", duration)
+            return LyricSearchEngine._empty_result(
+                "歌词为空", duration,
+                song_id=song_id,
+                matched_title=matched_title,
+                matched_artist=matched_artist,
+                lyric_source=lyric_source
+            )
         return {
             'ok': True,
             'lrc': lrc or '',
             'tlyric': tlyric or '',
+            'klyric': klyric or '',
+            'romalrc': romalrc or '',
             'text': text,
             'duration': duration or 0,
             'song_id': song_id,
             'matched_title': matched_title,
             'matched_artist': matched_artist,
+            'lyric_source': lyric_source,
             'error': ''
         }
+
+    @staticmethod
+    def _looks_like_no_lyrics(lrc, tlyric):
+        markers = (
+            '纯音乐', '暂无歌词', '暂无填词', '无歌词', '没有歌词',
+            '敬请欣赏', '请欣赏', 'instrumental', 'no lyric', 'no lyrics'
+        )
+        visible_lines = []
+        for payload in (lrc, tlyric):
+            for raw_line in str(payload or '').splitlines():
+                text = re.sub(r'\[[^\]]+\]', '', raw_line).strip()
+                if text and not text.lower().startswith('by:'):
+                    visible_lines.append(text)
+        if not visible_lines:
+            return False
+        compact = ''.join(visible_lines).lower()
+        return any(marker in compact for marker in markers) and (
+            len(visible_lines) <= 3 or len(compact) <= 40
+        )
 
     @staticmethod
     def _normalize(value):
         value = (value or '').lower()
         value = re.sub(r'[\s\-_·・.。:：,，/\\|]+', '', value)
         return value
+
+    @staticmethod
+    def _valid_song_id(song_id):
+        text = str(song_id or '').strip()
+        return text.isdigit() and int(text) > 0
+
+    @staticmethod
+    def _lyric_text(section):
+        if isinstance(section, dict):
+            return section.get('lyric') or ''
+        if isinstance(section, str):
+            return section
+        return ''
+
+    @staticmethod
+    def _extract_lyric_fields(payload):
+        if not isinstance(payload, dict):
+            payload = {}
+        data = payload.get('data')
+        if not isinstance(data, dict):
+            data = payload
+        return {
+            'lrc': LyricSearchEngine._lyric_text(data.get('lrc')),
+            'tlyric': LyricSearchEngine._lyric_text(data.get('tlyric')),
+            'klyric': LyricSearchEngine._lyric_text(data.get('klyric')),
+            'romalrc': LyricSearchEngine._lyric_text(data.get('romalrc')),
+            'nolyric': bool(
+                data.get('nolyric') or
+                data.get('pureMusic') or
+                payload.get('nolyric') or
+                payload.get('pureMusic')
+            ),
+            'uncollected': bool(data.get('uncollected') or payload.get('uncollected')),
+        }
+
+    @staticmethod
+    def _netease_lyric_cache_paths(song_id):
+        song_id = str(song_id or '').strip()
+        if not song_id:
+            return []
+        bases = []
+        local_app_data = os.environ.get('LOCALAPPDATA')
+        if local_app_data:
+            bases.extend([
+                os.path.join(local_app_data, 'NetEase', 'CloudMusic', 'webdata', 'lyric'),
+                os.path.join(local_app_data, 'Netease', 'CloudMusic', 'webdata', 'lyric'),
+            ])
+        bases.append(os.path.expanduser(
+            r'~\AppData\Local\NetEase\CloudMusic\webdata\lyric'
+        ))
+
+        seen = set()
+        paths = []
+        for base in bases:
+            path = os.path.normpath(os.path.join(base, song_id))
+            key = os.path.normcase(path)
+            if key not in seen:
+                seen.add(key)
+                paths.append(path)
+        return paths
+
+    @staticmethod
+    def _read_netease_lyric_cache(song_id):
+        for path in LyricSearchEngine._netease_lyric_cache_paths(song_id):
+            if not os.path.isfile(path):
+                continue
+            last_error = ""
+            for encoding in ('utf-8-sig', 'utf-8'):
+                try:
+                    with open(path, 'r', encoding=encoding) as f:
+                        return json.load(f), path
+                except UnicodeDecodeError as exc:
+                    last_error = str(exc)
+                    continue
+                except json.JSONDecodeError as exc:
+                    raise ValueError(f"本地歌词缓存 JSON 解析失败：{path}：{exc}") from exc
+            raise ValueError(f"本地歌词缓存读取失败：{path}：{last_error}")
+        return None, ''
+
+    @staticmethod
+    def _song_id_lyric_urls(song_id):
+        song_id = urllib.parse.quote(str(song_id))
+        return [
+            f"https://music.163.com/api/song/lyric?id={song_id}&lv=-1&kv=1&tv=-1",
+            f"https://music.163.com/api/song/lyric?os=pc&id={song_id}&lv=-1&tv=-1",
+        ]
+
+    @staticmethod
+    def search_netease_by_id(song_id, lyric_mode='original', title='',
+                             artist='', duration=0):
+        if not LyricSearchEngine._valid_song_id(song_id):
+            return LyricSearchEngine._empty_result("缺少有效网易云歌曲 ID", duration)
+
+        song_id = str(song_id).strip()
+        last_error = ""
+        try:
+            cached_payload, cache_path = LyricSearchEngine._read_netease_lyric_cache(song_id)
+            if cached_payload is not None:
+                fields = LyricSearchEngine._extract_lyric_fields(cached_payload)
+                if fields['nolyric'] or fields['uncollected']:
+                    return LyricSearchEngine._empty_result(
+                        "纯音乐或暂无歌词", duration,
+                        song_id=song_id,
+                        matched_title=title,
+                        matched_artist=artist,
+                        lyric_source='neteaseCache'
+                    )
+                if fields['lrc'].strip() or fields['tlyric'].strip():
+                    return LyricSearchEngine._ok_result(
+                        fields['lrc'], fields['tlyric'], duration, lyric_mode,
+                        song_id=song_id,
+                        matched_title=title,
+                        matched_artist=artist,
+                        klyric=fields['klyric'],
+                        romalrc=fields['romalrc'],
+                        lyric_source='neteaseCache'
+                    )
+                last_error = f"本地歌词缓存为空：{cache_path}"
+        except Exception as exc:
+            last_error = str(exc)
+
+        api_errors = []
+        for url in LyricSearchEngine._song_id_lyric_urls(song_id):
+            for attempt in range(2):
+                try:
+                    resp = requests.get(url, headers=LyricSearchEngine.HEADERS, timeout=8)
+                    resp.encoding = 'utf-8'
+                    resp.raise_for_status()
+                    payload = resp.json()
+                    fields = LyricSearchEngine._extract_lyric_fields(payload)
+                    if fields['nolyric'] or fields['uncollected']:
+                        return LyricSearchEngine._empty_result(
+                            "纯音乐或暂无歌词", duration,
+                            song_id=song_id,
+                            matched_title=title,
+                            matched_artist=artist,
+                            lyric_source='neteaseSongIdApi'
+                        )
+                    if fields['lrc'].strip() or fields['tlyric'].strip():
+                        return LyricSearchEngine._ok_result(
+                            fields['lrc'], fields['tlyric'], duration, lyric_mode,
+                            song_id=song_id,
+                            matched_title=title,
+                            matched_artist=artist,
+                            klyric=fields['klyric'],
+                            romalrc=fields['romalrc'],
+                            lyric_source='neteaseSongIdApi'
+                        )
+                    api_errors.append("网易云 songId 接口返回空歌词")
+                    break
+                except Exception as exc:
+                    api_errors.append(str(exc))
+                    if attempt == 0:
+                        time.sleep(0.3)
+
+        details = "；".join([msg for msg in [last_error] + api_errors if msg])
+        return LyricSearchEngine._empty_result(
+            f"网易云 songId 歌词获取失败：{details or '未知错误'}",
+            duration,
+            song_id=song_id,
+            matched_title=title,
+            matched_artist=artist,
+            lyric_source='neteaseSongIdApi'
+        )
 
     @staticmethod
     def _artist_names(song):
@@ -128,7 +363,16 @@ class LyricSearchEngine:
         return name_score + artist_score
 
     @staticmethod
-    def search_netease(song_name, artist="", lyric_mode='original'):
+    def search_netease(song_name, artist="", lyric_mode='original',
+                       song_id=None, duration=0):
+        if LyricSearchEngine._valid_song_id(song_id):
+            return LyricSearchEngine.search_netease_by_id(
+                song_id, lyric_mode,
+                title=song_name or '',
+                artist=artist or '',
+                duration=duration or 0
+            )
+
         last_error = ""
         keyword = f"{song_name} {artist}".strip()
         if not keyword:
@@ -148,21 +392,36 @@ class LyricSearchEngine:
                 if not song_id:
                     return LyricSearchEngine._empty_result("网易云返回结果缺少歌曲 ID")
                 duration = song.get('duration', 0)
-                lyric_url = f"https://music.163.com/api/song/lyric?id={song_id}&lv=1&kv=1&tv=-1"
+                lyric_url = f"https://music.163.com/api/song/lyric?id={song_id}&lv=-1&kv=1&tv=-1"
                 lrc_resp = requests.get(lyric_url, headers=LyricSearchEngine.HEADERS, timeout=8)
                 lrc_resp.encoding = 'utf-8'
                 lrc_resp.raise_for_status()
                 lrc_data = lrc_resp.json()
+                if lrc_data.get('nolyric') or lrc_data.get('uncollected'):
+                    return LyricSearchEngine._empty_result(
+                        "纯音乐或暂无歌词", duration,
+                        song_id=song_id,
+                        matched_title=song.get('name', ''),
+                        matched_artist=" / ".join(LyricSearchEngine._artist_names(song)),
+                        lyric_source='neteaseSearch'
+                    )
                 lrc = lrc_data.get('lrc', {}).get('lyric', '') or ''
                 tlyric = lrc_data.get('tlyric', {}).get('lyric', '') or ''
                 if not lrc.strip() and not tlyric.strip():
-                    return LyricSearchEngine._empty_result("网易云返回空歌词", duration)
+                    return LyricSearchEngine._empty_result(
+                        "网易云返回空歌词", duration,
+                        song_id=song_id,
+                        matched_title=song.get('name', ''),
+                        matched_artist=" / ".join(LyricSearchEngine._artist_names(song)),
+                        lyric_source='neteaseSearch'
+                    )
                 matched_artist = " / ".join(LyricSearchEngine._artist_names(song))
                 return LyricSearchEngine._ok_result(
                     lrc, tlyric, duration, lyric_mode,
                     song_id=song_id,
                     matched_title=song.get('name', ''),
-                    matched_artist=matched_artist
+                    matched_artist=matched_artist,
+                    lyric_source='neteaseSearch'
                 )
             except Exception as e:
                 last_error = str(e)
@@ -245,9 +504,14 @@ class LyricSearchEngine:
             return None, None, 0
 
     @staticmethod
-    def search(song_name, artist="", source="网易云", lyric_mode='original'):
+    def search(song_name, artist="", source="网易云", lyric_mode='original',
+               song_id=None, duration=0):
         if source == "网易云":
-            return LyricSearchEngine.search_netease(song_name, artist, lyric_mode)
+            return LyricSearchEngine.search_netease(
+                song_name, artist, lyric_mode,
+                song_id=song_id,
+                duration=duration
+            )
         elif source == "QQ音乐":
             return LyricSearchEngine._legacy_pair_to_result(
                 LyricSearchEngine.search_qq(song_name, artist), lyric_mode)
@@ -261,20 +525,29 @@ class LyricSearchEngine:
 class LyricFetchWorker(QThread):
     result_ready = pyqtSignal(dict)
 
-    def __init__(self, song, artist, source, lyric_mode, context=None, parent=None):
+    def __init__(self, song, artist, source, lyric_mode,
+                 song_id=None, duration_ms=0, context=None, parent=None):
         super().__init__(parent)
         self.song = song
         self.artist = artist
         self.source = source
         self.lyric_mode = lyric_mode
+        self.song_id = song_id
+        self.duration_ms = duration_ms or 0
         self.context = context or {}
 
     def run(self):
-        result = LyricSearchEngine.search(self.song, self.artist, self.source, self.lyric_mode)
+        result = LyricSearchEngine.search(
+            self.song, self.artist, self.source, self.lyric_mode,
+            song_id=self.song_id,
+            duration=self.duration_ms
+        )
         result['requested_song'] = self.song
         result['requested_artist'] = self.artist
         result['source'] = self.source
         result['lyric_mode'] = self.lyric_mode
+        if LyricSearchEngine._valid_song_id(self.song_id) and not result.get('song_id'):
+            result['song_id'] = self.song_id
         result['context'] = self.context
         self.result_ready.emit(result)
 
@@ -305,10 +578,87 @@ class NeteaseMediaSessionWorker(QThread):
         self._session_clock_track_identity = None
         self._session_clock_start_ms = None
         self._session_clock_position_ms = 0
+        self._cloudmusic_detector = None
+        self._cloudmusic_detector_started = False
+        self._cloudmusic_detector_error = ""
 
     def stop(self):
         self._running = False
+        self._stop_cloudmusic_detector()
         self._close_memory_handle()
+
+    def _start_cloudmusic_detector(self):
+        if self._cloudmusic_detector_started:
+            return
+        self._cloudmusic_detector_started = True
+        try:
+            from cloudmusic_detector import CloudMusic
+            self._cloudmusic_detector = CloudMusic(
+                poll_interval=max(0.15, self.interval_ms / 1000)
+            )
+            self._cloudmusic_detector.start()
+            self._cloudmusic_detector_error = ""
+        except Exception as exc:
+            self._cloudmusic_detector = None
+            self._cloudmusic_detector_error = str(exc)
+
+    def _stop_cloudmusic_detector(self):
+        detector = self._cloudmusic_detector
+        self._cloudmusic_detector = None
+        if not detector:
+            return
+        try:
+            detector.stop()
+        except Exception:
+            pass
+
+    def _cloudmusic_detector_snapshot(self):
+        detector = self._cloudmusic_detector
+        if not detector:
+            return None
+        try:
+            state = detector.state
+            if not state or not getattr(state, 'has_track', False):
+                return None
+            track = state.track
+            title = getattr(track, 'name', '') or ''
+            artists = getattr(track, 'artists', ()) or ()
+            artist = (
+                getattr(track, 'artist_str', '') or
+                " / ".join(str(name) for name in artists if name)
+            )
+            raw_song_id = (
+                getattr(track, 'id', None) or
+                getattr(track, 'song_id', None) or
+                getattr(track, 'songId', None)
+            )
+            song_id = (
+                str(raw_song_id).strip()
+                if LyricSearchEngine._valid_song_id(raw_song_id)
+                else None
+            )
+            duration_ms = int(max(0, getattr(track, 'duration', 0) or 0) * 1000)
+            position_ms = int(max(0, getattr(state, 'position', 0) or 0) * 1000)
+            if duration_ms > 0:
+                position_ms = min(position_ms, duration_ms)
+            if not title:
+                return None
+            return {
+                'available': True,
+                'source_app': 'cloudmusic_detector',
+                'title': title,
+                'artist': artist,
+                'song_id': song_id,
+                'position_ms': position_ms,
+                'duration_ms': duration_ms,
+                'playing': bool(getattr(state, 'is_playing', False)),
+                'position_source': 'cloudmusicElog',
+                'status': None,
+                'reason': ''
+            }
+        except Exception as exc:
+            self._cloudmusic_detector_error = str(exc)
+            return None
 
     def _reset_memory_progress_state(self):
         self._last_memory_position_ms = None
@@ -764,6 +1114,7 @@ class NeteaseMediaSessionWorker(QThread):
         return trusted, effective_playing
 
     async def _build_snapshot(self, manager, playback_status_cls):
+        detector_snapshot = self._cloudmusic_detector_snapshot()
         sessions = list(manager.get_sessions() or [])
         session = None
         for candidate in sessions:
@@ -775,6 +1126,8 @@ class NeteaseMediaSessionWorker(QThread):
             if current and self._is_netease_source(current.source_app_user_model_id):
                 session = current
         if session is None:
+            if detector_snapshot:
+                return detector_snapshot
             return {'available': False, 'reason': '未检测到网易云媒体会话'}
 
         props = await session.try_get_media_properties_async()
@@ -783,26 +1136,43 @@ class NeteaseMediaSessionWorker(QThread):
         status = playback.playback_status if playback else None
         title = (props.title if props else '') or ''
         artist = (props.artist if props else '') or ''
+        song_id = None
         duration_ms = self._td_ms(timeline.end_time) if timeline else 0
         position_ms = self._td_ms(timeline.position) if timeline else 0
         playing = status == playback_status_cls.PLAYING
-        position_source = 'smtc' if (duration_ms > 0 or position_ms > 0) else 'none'
         now_ms = int(time.time() * 1000)
-        track_identity = f"{title}\0{artist}"
+        last_updated_ms = self._datetime_ms(getattr(timeline, 'last_updated_time', None)) if timeline else 0
+        has_smtc_position = position_ms > 0 or (playing and duration_ms > 0 and last_updated_ms > 0)
+        position_source = 'smtc' if has_smtc_position else 'none'
+
+        if detector_snapshot:
+            title = detector_snapshot.get('title') or title
+            artist = detector_snapshot.get('artist') or artist
+            song_id = detector_snapshot.get('song_id') or song_id
+            position_ms = int(detector_snapshot.get('position_ms') or 0)
+            duration_ms = int(detector_snapshot.get('duration_ms') or duration_ms or 0)
+            playing = detector_snapshot.get('playing', playing)
+            position_source = detector_snapshot.get('position_source') or 'cloudmusicElog'
+
+        track_identity = f"{song_id or title}\0{artist}"
         if track_identity != self._memory_track_identity:
             self._memory_track_identity = track_identity
             self._reset_memory_progress_state()
             self._reset_session_clock(track_identity, now_ms, 0, playing)
         if timeline and position_source == 'smtc' and playing:
-            last_updated_ms = self._datetime_ms(getattr(timeline, 'last_updated_time', None))
             if last_updated_ms:
                 position_ms += max(0, now_ms - last_updated_ms)
                 if duration_ms > 0:
                     position_ms = min(position_ms, duration_ms)
 
         if title and (position_source == 'none' or duration_ms == 0):
-            history_progress = self._netease_history_progress(title, artist, playing, now_ms)
+            history_progress = (
+                self._netease_history_progress_by_id(song_id, playing, now_ms)
+                if song_id else
+                self._netease_history_progress(title, artist, playing, now_ms)
+            )
             if history_progress:
+                song_id = history_progress.get('song_id') or song_id
                 if position_source == 'none':
                     position_ms = history_progress['position_ms']
                     position_source = history_progress['position_source']
@@ -825,7 +1195,7 @@ class NeteaseMediaSessionWorker(QThread):
                     memory_position_ms = min(memory_position_ms, duration_ms)
                 memory_trusted, memory_playing = self._memory_progress_trust(
                     memory_position_ms, now_ms, playing)
-                if memory_trusted:
+                if memory_trusted and position_source != 'cloudmusicElog':
                     position_ms = memory_position_ms
                     position_source = memory_progress['position_source']
                     playing = bool(memory_playing)
@@ -836,6 +1206,7 @@ class NeteaseMediaSessionWorker(QThread):
             'source_app': session.source_app_user_model_id,
             'title': title,
             'artist': artist,
+            'song_id': song_id,
             'position_ms': position_ms,
             'duration_ms': duration_ms,
             'playing': playing,
@@ -845,6 +1216,8 @@ class NeteaseMediaSessionWorker(QThread):
         }
 
     async def _run_async(self):
+        self._start_cloudmusic_detector()
+        manager = None
         try:
             from winsdk.windows.media.control import (
                 GlobalSystemMediaTransportControlsSessionManager,
@@ -853,12 +1226,17 @@ class NeteaseMediaSessionWorker(QThread):
             manager = await GlobalSystemMediaTransportControlsSessionManager.request_async()
         except Exception as e:
             self.error.emit(f"媒体会话初始化失败：{e}")
-            return
 
         while self._running:
             try:
-                snapshot = await self._build_snapshot(
-                    manager, GlobalSystemMediaTransportControlsSessionPlaybackStatus)
+                if manager:
+                    snapshot = await self._build_snapshot(
+                        manager, GlobalSystemMediaTransportControlsSessionPlaybackStatus)
+                else:
+                    snapshot = self._cloudmusic_detector_snapshot() or {
+                        'available': False,
+                        'reason': self._cloudmusic_detector_error or '未检测到网易云播放状态'
+                    }
                 self.snapshot_ready.emit(snapshot)
             except Exception as e:
                 self.snapshot_ready.emit({'available': False, 'reason': f'媒体会话读取失败：{e}'})
@@ -921,16 +1299,18 @@ class LyricFetcher:
 
     @staticmethod
     def fetch_and_set(panel, song=None, artist=None, position_ms=None,
-                      duration_ms=None, auto=False, force=False):
+                      duration_ms=None, song_id=None, auto=False, force=False):
         panel.status.setText("状态：正在获取当前播放...")
         QApplication.processEvents()
         source = panel.source_combo.currentText()
         snapshot = getattr(panel, 'media_snapshot', {}) or {}
-        if source == "网易云" and not song and snapshot.get('available'):
-            song = snapshot.get('title') or ''
-            artist = snapshot.get('artist') or ''
+        if source == "网易云" and snapshot.get('available'):
+            song_id = snapshot.get('song_id') or song_id
             position_ms = snapshot.get('position_ms', position_ms)
             duration_ms = snapshot.get('duration_ms', duration_ms)
+            if not song:
+                song = snapshot.get('title') or ''
+                artist = snapshot.get('artist') or ''
 
         if not song:
             player_name = panel.player_combo.currentText()
@@ -963,7 +1343,7 @@ class LyricFetcher:
         panel.begin_lyric_fetch(
             song, artist or '', auto=auto,
             position_ms=position_ms, duration_ms=duration_ms,
-            force=force
+            song_id=song_id, force=force
         )
 
 # ==================== 默认预设 ====================
@@ -1114,7 +1494,9 @@ def build_display_lrc(lrc_text, tlyric_text, lyric_mode='original'):
     return "\n".join(output)
 
 
-def make_track_key(title, artist):
+def make_track_key(title, artist, song_id=None):
+    if LyricSearchEngine._valid_song_id(song_id):
+        return f"id:{str(song_id).strip()}"
     return f"{LyricSearchEngine._normalize(title)}|{LyricSearchEngine._normalize(artist)}"
 
 # ==================== 绘制工具 ====================
@@ -1260,10 +1642,21 @@ class LyricWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("歌词悬浮窗")
-        self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool | Qt.WindowTransparentForInput)
+        self.setWindowIcon(app_icon())
+        flags = (
+            Qt.FramelessWindowHint |
+            Qt.WindowStaysOnTopHint |
+            Qt.Tool |
+            Qt.WindowTransparentForInput
+        )
+        no_shadow = getattr(Qt, 'NoDropShadowWindowHint', None)
+        if no_shadow is not None:
+            flags |= no_shadow
+        self.setWindowFlags(flags)
         self.setAttribute(Qt.WA_TranslucentBackground)
         screen = QApplication.primaryScreen().geometry()
         self.setGeometry(screen)
+        disable_windows_dwm_shadow(self)
         self.font = QFont("Microsoft YaHei", 28, QFont.Bold)
         self.text_color = QColor("#fffeef"); self.stroke_color = QColor("#d8a523")
         self.stroke_width = 0.5; self.angle_min = -10; self.angle_max = 10
@@ -1440,7 +1833,7 @@ class LyricWindow(QMainWindow):
             return
         active_index = self.current_line - 1
         speed = self._line_char_speed(line_index)
-        if not force and active_index == line_index:
+        if active_index == line_index:
             if position_ms is not None:
                 elapsed_in_line = max(0, position_ms - self.lyric_timeline[line_index][0])
                 self.char_index = min(self._current_total_chars(), int(elapsed_in_line / speed))
@@ -1490,7 +1883,7 @@ class LyricWindow(QMainWindow):
             return
         self._start_line(line_index, position_ms=position_ms, force=force)
 
-    def set_external_position(self, position_ms, playing=True, duration_ms=0):
+    def set_external_position(self, position_ms, playing=True, duration_ms=0, force=False):
         if position_ms is None:
             return
         now_ms = time.time() * 1000
@@ -1529,18 +1922,18 @@ class LyricWindow(QMainWindow):
             self.external_playing and position_ms == 0 and duration_ms == 0 and
             previous_position is not None and inferred_position > 800
         )
-        if invalid_zero_timeline:
+        if invalid_zero_timeline and not force:
             return
 
         # If the reported position is unchanged while playing, keep the local
         # clock running instead of repeatedly rewinding the visible characters.
-        if stalled_position and inferred_position >= position_ms:
+        if stalled_position and inferred_position >= position_ms and not force:
             return
 
         self.start_time = now_ms - position_ms
         if not self.external_playing:
             self.char_timer.stop()
-        self.seek_to_position(position_ms)
+        self.seek_to_position(position_ms, force=force)
     def compute_perspective(self):
         if not self.perspective_enabled:
             self.persp_transform = QTransform()
@@ -1694,6 +2087,7 @@ class ControlPanel(QWidget):
                     artist=self.media_snapshot.get('artist'),
                     position_ms=self.media_snapshot.get('position_ms'),
                     duration_ms=self.media_snapshot.get('duration_ms'),
+                    song_id=self.media_snapshot.get('song_id'),
                     auto=True
                 )
 
@@ -1705,21 +2099,30 @@ class ControlPanel(QWidget):
     def lyric_mode(self):
         return self.lyric_mode_combo.currentData() if hasattr(self, 'lyric_mode_combo') else 'original'
 
+    def pause_lyrics_until_fetch(self, message=None):
+        self.loaded_track_key = None
+        self.loaded_song_id = None
+        self.lyric_window.stop_lyric()
+        if message:
+            self.status.setText(message)
+
     def on_media_snapshot(self, snapshot):
         self.media_snapshot = snapshot or {}
         if not self.media_snapshot.get('available'):
             return
         title = self.media_snapshot.get('title', '')
         artist = self.media_snapshot.get('artist', '')
-        key = make_track_key(title, artist)
+        song_id = self.media_snapshot.get('song_id')
+        key = make_track_key(title, artist, song_id)
         if not key.strip('|'):
             return
 
         if self.loaded_track_key == key:
-            self.lyric_window.set_external_position(
+            self._apply_external_sync_position(
                 self.media_snapshot.get('position_ms', 0),
                 self.media_snapshot.get('playing', True),
-                self.media_snapshot.get('duration_ms', 0)
+                self.media_snapshot.get('duration_ms', 0),
+                self.media_snapshot.get('position_source')
             )
 
         if key != self.current_track_key:
@@ -1729,11 +2132,12 @@ class ControlPanel(QWidget):
                 (self.auto_switch_check.isChecked() or self.player_sync_enabled)
             )
             if should_sync:
-                self.status.setText(f"状态：检测到「{title}」，正在同步歌词...")
+                self.pause_lyrics_until_fetch(f"状态：检测到「{title}」，正在同步歌词...")
                 LyricFetcher.fetch_and_set(
                     self, song=title, artist=artist,
                     position_ms=self.media_snapshot.get('position_ms'),
                     duration_ms=self.media_snapshot.get('duration_ms'),
+                    song_id=song_id,
                     auto=True
                 )
 
@@ -1745,6 +2149,7 @@ class ControlPanel(QWidget):
     @staticmethod
     def _position_source_rank(source):
         ranks = {
+            'cloudmusicElog': 6,
             'cloudmusicMemory': 5,
             'smtc': 4,
             'historyTracksById': 4,
@@ -1759,7 +2164,11 @@ class ControlPanel(QWidget):
         snapshot = self.media_snapshot or {}
         if not snapshot.get('available'):
             return None
-        snapshot_key = make_track_key(snapshot.get('title', ''), snapshot.get('artist', ''))
+        snapshot_key = make_track_key(
+            snapshot.get('title', ''),
+            snapshot.get('artist', ''),
+            snapshot.get('song_id')
+        )
         if snapshot_key != key:
             return None
         return snapshot
@@ -1803,18 +2212,81 @@ class ControlPanel(QWidget):
             position_ms = max(0, position_ms)
         return position_ms, duration_ms, source
 
+    def _resolve_live_sync_position(self):
+        if self.source_combo.currentText() != "网易云":
+            return None
+        if not self.loaded_track_key or not self.lyric_window.use_external_sync:
+            return None
+
+        snapshot = self._latest_snapshot_for_key(self.loaded_track_key)
+        position_ms = 0
+        duration_ms = self.lyric_window.song_duration or 0
+        source = 'none'
+        playing = True
+
+        if snapshot:
+            position_ms = int(snapshot.get('position_ms') or 0)
+            duration_ms = int(snapshot.get('duration_ms') or duration_ms or 0)
+            source = snapshot.get('position_source') or source
+            playing = snapshot.get('playing', playing)
+
+        if self.loaded_song_id and self.media_worker:
+            history_progress = self.media_worker._netease_history_progress_by_id(
+                self.loaded_song_id, playing=playing)
+            should_use_history = (
+                history_progress and (
+                    self._position_source_rank(history_progress.get('position_source')) > self._position_source_rank(source) or
+                    source in ('sessionClock', 'historyTracks', 'none', None)
+                )
+            )
+            if should_use_history:
+                position_ms = int(history_progress.get('position_ms') or position_ms)
+                duration_ms = int(history_progress.get('duration_ms') or duration_ms or 0)
+                source = history_progress.get('position_source') or source
+
+        if source == 'none':
+            return None
+        if duration_ms > 0:
+            position_ms = min(max(0, position_ms), duration_ms)
+        else:
+            position_ms = max(0, position_ms)
+        return position_ms, playing, duration_ms, source
+
+    def _apply_external_sync_position(self, position_ms, playing, duration_ms, source):
+        try:
+            position_ms = max(0, int(position_ms or 0))
+        except (TypeError, ValueError):
+            return
+        local_position = self.lyric_window._position_from_start_time()
+        reliable_seek_source = source in ('cloudmusicElog', 'smtc', 'cloudmusicMemory')
+        force = reliable_seek_source and abs(position_ms - local_position) >= 900
+        self.lyric_window.set_external_position(
+            position_ms, playing, duration_ms, force=force
+        )
+
+    def sync_current_playback_position(self):
+        resolved = self._resolve_live_sync_position()
+        if not resolved:
+            return
+        position_ms, playing, duration_ms, source = resolved
+        self._apply_external_sync_position(position_ms, playing, duration_ms, source)
+
     def begin_lyric_fetch(self, song, artist='', auto=False,
-                          position_ms=None, duration_ms=None, force=False):
+                          position_ms=None, duration_ms=None,
+                          song_id=None, force=False):
         source = self.source_combo.currentText()
         lyric_mode = self.lyric_mode()
-        key = make_track_key(song, artist)
+        key = make_track_key(song, artist, song_id)
         if auto and key.strip('|'):
             self.current_track_key = key
         if not force and key in self.pending_track_keys:
             return
         if auto and not force and key == self.loaded_track_key:
             playing = (self.media_snapshot or {}).get('playing', True)
-            self.lyric_window.set_external_position(position_ms or 0, playing, duration_ms or 0)
+            self._apply_external_sync_position(
+                position_ms or 0, playing, duration_ms or 0,
+                (self.media_snapshot or {}).get('position_source')
+            )
             return
 
         self.pending_track_keys.add(key)
@@ -1823,24 +2295,36 @@ class ControlPanel(QWidget):
             'auto': auto,
             'position_ms': position_ms or 0,
             'duration_ms': duration_ms or 0,
+            'song_id': str(song_id).strip() if LyricSearchEngine._valid_song_id(song_id) else None,
             'position_source': (self.media_snapshot or {}).get('position_source'),
             'started_at': time.time()
         }
-        worker = LyricFetchWorker(song, artist, source, lyric_mode, context, self)
+        worker = LyricFetchWorker(
+            song, artist, source, lyric_mode,
+            song_id=song_id,
+            duration_ms=duration_ms or 0,
+            context=context,
+            parent=self
+        )
         worker.result_ready.connect(self.on_lyric_fetch_finished)
         worker.finished.connect(worker.deleteLater)
         self.fetch_workers.append(worker)
-        self.status.setText(f"状态：从{source}搜索「{song}」...")
+        lookup_label = "songId 获取" if source == "网易云" and context.get('song_id') else "搜索"
+        self.status.setText(f"状态：从{source}{lookup_label}「{song}」...")
         worker.start()
 
     def schedule_fetch_retry(self, result):
         context = result.get('context', {})
-        key = context.get('key') or make_track_key(result.get('requested_song'), result.get('requested_artist'))
+        song_id = context.get('song_id') or result.get('song_id')
+        key = context.get('key') or make_track_key(
+            result.get('requested_song'), result.get('requested_artist'), song_id)
         if not context.get('auto') or key != self.current_track_key:
             return
         attempts = self.fetch_retry_counts.get(key, 0)
         if attempts >= 5:
-            self.status.setText(f"状态：歌词获取失败，已停止重试：{result.get('error')}")
+            self.pause_lyrics_until_fetch(
+                f"状态：未获取到歌词，已暂停显示并停止重试：{result.get('error')}"
+            )
             return
         self.fetch_retry_counts[key] = attempts + 1
         delay_ms = min(30000, [2000, 5000, 10000, 20000, 30000][attempts])
@@ -1854,6 +2338,7 @@ class ControlPanel(QWidget):
                 song, artist, auto=True,
                 position_ms=(self.media_snapshot or {}).get('position_ms', 0),
                 duration_ms=(self.media_snapshot or {}).get('duration_ms', 0),
+                song_id=song_id,
                 force=True
             )
         QTimer.singleShot(delay_ms, retry_current_track)
@@ -1863,13 +2348,17 @@ class ControlPanel(QWidget):
         if worker in self.fetch_workers:
             self.fetch_workers.remove(worker)
         context = result.get('context', {})
-        key = context.get('key') or make_track_key(result.get('requested_song'), result.get('requested_artist'))
+        song_id = context.get('song_id') or result.get('song_id')
+        key = context.get('key') or make_track_key(
+            result.get('requested_song'), result.get('requested_artist'), song_id)
         self.pending_track_keys.discard(key)
 
         if context.get('auto') and key != self.current_track_key:
             return
 
         if not result.get('ok'):
+            error = result.get('error') or "未获取到歌词"
+            self.pause_lyrics_until_fetch(f"状态：未获取到歌词，已暂停显示：{error}")
             self.schedule_fetch_retry(result)
             return
 
@@ -1881,14 +2370,22 @@ class ControlPanel(QWidget):
                 key, context, result, duration)
         self.fetch_retry_counts.pop(key, None)
         self.loaded_track_key = key
+        self.loaded_song_id = song_id or result.get('song_id')
         self.text_input.setPlainText(result.get('text', ''))
         self.lyric_window.song_duration = duration
         matched = result.get('matched_title') or result.get('requested_song')
+        source_labels = {
+            'neteaseCache': '本地缓存',
+            'neteaseSongIdApi': 'songId接口',
+            'neteaseSearch': '搜索匹配'
+        }
+        source_label = source_labels.get(result.get('lyric_source'), result.get('lyric_source') or '')
+        source_note = f"，歌词来源：{source_label}" if source_label else ""
         if context.get('auto'):
             self.status.setText(
-                f"状态：已获取「{matched}」的歌词，同步到 {start_position_ms // 1000}s（{start_source}）")
+                f"状态：已获取「{matched}」的歌词，同步到 {start_position_ms // 1000}s（{start_source}{source_note}）")
         else:
-            self.status.setText(f"状态：已获取「{matched}」的歌词")
+            self.status.setText(f"状态：已获取「{matched}」的歌词{source_note}")
         self.start(
             start_position_ms=start_position_ms,
             external_sync=bool(context.get('auto')),
@@ -1921,17 +2418,21 @@ class ControlPanel(QWidget):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("歌词字幕器 - 控制面板")
+        self.setWindowIcon(app_icon())
         self.setWindowFlags(Qt.Window | Qt.WindowStaysOnTopHint)
         self.current_color = QColor("#fffeef"); self.current_stroke_color = QColor("#d8a523")
         self.current_glow_color = QColor("#d8a523")
         self.media_snapshot = {}
         self.current_track_key = None
         self.loaded_track_key = None
+        self.loaded_song_id = None
         self.player_sync_enabled = False
         self.pending_track_keys = set()
         self.fetch_retry_counts = {}
         self.fetch_workers = []
         self.media_worker = None
+        self.sync_timer = QTimer(self)
+        self.sync_timer.timeout.connect(self.sync_current_playback_position)
         all_data = load_all_config()
         self.presets = all_data['presets']; self.players = all_data.get('players', dict(DEFAULT_PLAYERS))
         settings = all_data['settings']
@@ -2290,10 +2791,11 @@ class ControlPanel(QWidget):
                 self.auto_switch_check.setChecked(settings.get('auto_switch', False))
             except: pass
 
-        self.media_worker = NeteaseMediaSessionWorker()
+        self.media_worker = NeteaseMediaSessionWorker(interval_ms=250)
         self.media_worker.snapshot_ready.connect(self.on_media_snapshot)
         self.media_worker.error.connect(self.on_media_error)
         self.media_worker.start()
+        self.sync_timer.start(250)
         
 
     def refresh_player_list(self):
@@ -2444,9 +2946,12 @@ class ControlPanel(QWidget):
 
     def stop(self):
         self.player_sync_enabled = False
+        self.loaded_track_key = None
+        self.loaded_song_id = None
         self.lyric_window.stop_lyric(); self.status.setText("状态：已停止")
     def closeEvent(self, event):
         save_all_config(self, self.presets, self.players)
+        self.sync_timer.stop()
         if self.media_worker:
             self.media_worker.stop()
             self.media_worker.wait(1500)
@@ -2456,6 +2961,7 @@ class ControlPanel(QWidget):
 
 if __name__ == "__main__":
     app = QApplication(sys.argv)
+    app.setWindowIcon(app_icon())
     panel = ControlPanel()
     screen = app.primaryScreen().geometry()
     x = (screen.width() - panel.width()) // 2

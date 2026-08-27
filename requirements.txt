@@ -3,4 +3,5 @@ requests==2.34.2
 psutil==7.2.2
 pywin32==312
 winsdk==1.0.0b10
+netease-cloudmusic-detector==2.0.5
 pyinstaller==6.22.2

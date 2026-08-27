@@ -4,3 +4,4 @@ __pycache__/
 lyric_config.json
 build/
 *.spec
+.codex_tmp/
