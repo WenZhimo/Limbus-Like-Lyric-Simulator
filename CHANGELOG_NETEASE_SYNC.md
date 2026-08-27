@@ -1,6 +1,6 @@
 # 网易云歌词同步问题：给原版开发者的修复手册
 
-生成时间：2026-08-27 20:38:12 +08:00
+生成时间：2026-08-28 +08:00
 
 ## 快速索引
 
@@ -13,7 +13,7 @@
 | P1-2 | 一次获取失败后影响后续自动播放             | `current_track_key` 与 `loaded_track_key` 没有明确分离 | 当前歌曲失败只影响当前 key；切歌后清失败状态并重新获取                                    |
 | P1-3 | 原文/翻译不能同时显示                      | 原版把 `lrc` 与 `tlyric` 当作二选一文本                | 按时间戳合并 `lrc` 与 `tlyric`，UI 支持多行歌词                                           |
 | P2-1 | 程序/exe 图标不一致                        | exe 外壳图标和运行时窗口图标是两个路径                 | `--icon cutout.ico` 写 exe 图标，`--add-data cutout.png` 供 PyQt 运行时加载               |
-| P2-2 | 悬浮窗在任务栏区域留下系统窗口阴影          | 透明无边框顶层窗口仍可能被 Qt/DWM 绘制非客户区阴影     | 加 `Qt.NoDropShadowWindowHint`，并用 `DwmSetWindowAttribute` 禁用 DWM 非客户区渲染        |
+| P2-2 | 悬浮窗在任务栏区域留下系统窗口阴影          | 全屏透明顶层窗口覆盖任务栏，且 Qt/DWM 仍可能绘制边缘阴影 | 使用 `availableGeometry()` 避开任务栏，并刷新无边框/无激活/无阴影原生窗口样式           |
 
 ## 改动地图
 
@@ -21,23 +21,23 @@
 
 | 功能                            | 当前代码入口                                                       |
 | ------------------------------- | ------------------------------------------------------------------ |
-| 网易云 songId 歌词入口          | `testauto.py:250` `LyricSearchEngine.search_netease_by_id()`       |
-| 网易云搜索 fallback             | `testauto.py:366` `LyricSearchEngine.search_netease()`             |
-| 纯音乐/无歌词识别               | `testauto.py:139` `LyricSearchEngine._looks_like_no_lyrics()`      |
-| 网易云播放状态 worker           | `testauto.py:555` `NeteaseMediaSessionWorker`                      |
-| 启动网易云日志检测器            | `testauto.py:590` `_start_cloudmusic_detector()`                   |
-| 将日志状态转为统一 snapshot     | `testauto.py:615` `_cloudmusic_detector_snapshot()`                |
-| 合并 SMTC、elog、history、clock | `testauto.py:1116` `_build_snapshot()`                             |
-| 双语 LRC 生成                   | `testauto.py:1474` `build_display_lrc()`                           |
-| 同句内字进度更新                | `testauto.py:1831` `LyricWindow._start_line()`                     |
-| 外部进度驱动                    | `testauto.py:1886` `LyricWindow.set_external_position()`           |
-| 失败/待获取时暂停显示           | `testauto.py:2102` `ControlPanel.pause_lyrics_until_fetch()`       |
-| 外部进度强制 seek 判断          | `testauto.py:2255` `ControlPanel._apply_external_sync_position()`  |
-| 250ms 周期同步                  | `testauto.py:2267` `ControlPanel.sync_current_playback_position()` |
-| 歌词模式下拉                    | `testauto.py:2537` 到 `testauto.py:2541`                           |
+| 网易云 songId 歌词入口          | `testauto.py:322` `LyricSearchEngine.search_netease_by_id()`       |
+| 网易云搜索 fallback             | `testauto.py:438` `LyricSearchEngine.search_netease()`             |
+| 纯音乐/无歌词识别               | `testauto.py:211` `LyricSearchEngine._looks_like_no_lyrics()`      |
+| 网易云播放状态 worker           | `testauto.py:627` `NeteaseMediaSessionWorker`                      |
+| 启动网易云日志检测器            | `testauto.py:662` `_start_cloudmusic_detector()`                   |
+| 将日志状态转为统一 snapshot     | `testauto.py:687` `_cloudmusic_detector_snapshot()`                |
+| 合并 SMTC、elog、history、clock | `testauto.py:1188` `_build_snapshot()`                             |
+| 双语 LRC 生成                   | `testauto.py:1546` `build_display_lrc()`                           |
+| 同句内字进度更新                | `testauto.py:1915` `LyricWindow._start_line()`                     |
+| 外部进度驱动                    | `testauto.py:1970` `LyricWindow.set_external_position()`           |
+| 失败/待获取时暂停显示           | `testauto.py:2186` `ControlPanel.pause_lyrics_until_fetch()`       |
+| 外部进度强制 seek 判断          | `testauto.py:2339` `ControlPanel._apply_external_sync_position()`  |
+| 250ms 周期同步                  | `testauto.py:2351` `ControlPanel.sync_current_playback_position()` |
+| 歌词模式下拉                    | `testauto.py:2621` 到 `testauto.py:2625`                           |
 | 程序图标资源                    | `testauto.py:30` `APP_ICON_FILE = "cutout.png"`                    |
-| 悬浮窗窗口阴影禁用              | `testauto.py:43` `disable_windows_dwm_shadow()` / `LyricWindow.__init__()` |
-| 独立效果测试窗阴影禁用          | `effect.py:9` `disable_windows_dwm_shadow()` / `TestWindow.__init__()` |
+| 悬浮窗窗口阴影禁用              | `testauto.py:44` `overlay_work_area()` / `testauto.py:57` `disable_windows_dwm_shadow()` / `LyricWindow.__init__()` |
+| 独立效果测试窗阴影禁用          | `effect.py:12` `overlay_work_area()` / `effect.py:25` `disable_windows_dwm_shadow()` / `TestWindow.__init__()` |
 
 ## 新增依赖
 
@@ -516,9 +516,27 @@ $icon.Width, $icon.Height
 
 Qt 透明顶层窗口在 Windows 上通常需要 `Qt.FramelessWindowHint` 和 `Qt.WA_TranslucentBackground`。但透明无边框并不必然等于没有系统投影，Qt 或 Windows DWM 仍可能给顶层窗口绘制非客户区阴影。
 
+第一次只加 `Qt.NoDropShadowWindowHint` 和 `DWMWA_NCRENDERING_POLICY` 后仍有残影，核心原因是悬浮窗仍使用 `primaryScreen().geometry()` 铺满整块屏幕，透明窗口实际覆盖到了任务栏区域。即使窗口内容透明，任务栏与顶层透明窗口的合成边界仍可能留下影子或边缘痕迹。
+
 ### 修复方法
 
-第一层修复是在悬浮窗 flags 里加入 Qt 自带的无阴影标志：
+第一层修复是不要让悬浮窗覆盖任务栏。用 `QScreen.availableGeometry()` 替代 `QScreen.geometry()`，并保留少量边缘缓冲，避免不可见窗口边界紧贴任务栏：
+
+```python
+def overlay_work_area():
+    screen = QApplication.primaryScreen()
+    if screen is None:
+        return None
+    rect = screen.availableGeometry()
+    if rect.isNull():
+        rect = screen.geometry()
+    guard = OVERLAY_EDGE_GUARD_PX
+    if guard > 0 and rect.width() > guard * 2 and rect.height() > guard * 2:
+        rect = rect.adjusted(guard, guard, -guard, -guard)
+    return rect
+```
+
+第二层修复是在悬浮窗 flags 里加入 Qt 自带的无阴影、无焦点标志：
 
 ```python
 flags = (
@@ -533,7 +551,7 @@ if no_shadow is not None:
 self.setWindowFlags(flags)
 ```
 
-第二层修复是在窗口句柄创建后、`show()` 前调用 Windows DWM：
+第三层修复是在窗口句柄创建后调用 Windows 原生 API，并在 `showEvent()` 里再次刷新一次，避免 Qt `show()` 时重建或改写窗口样式：
 
 ```python
 disable_windows_dwm_shadow(self)
@@ -542,10 +560,14 @@ disable_windows_dwm_shadow(self)
 当前实现里 `disable_windows_dwm_shadow()` 使用：
 
 ```text
+SetWindowLongPtrW 移除 WS_CAPTION / WS_THICKFRAME / WS_SYSMENU 等普通窗口样式
+SetWindowLongPtrW 加上 WS_EX_LAYERED / WS_EX_TRANSPARENT / WS_EX_TOOLWINDOW / WS_EX_NOACTIVATE
 DwmSetWindowAttribute(hwnd, DWMWA_NCRENDERING_POLICY, DWMNCRP_DISABLED)
+DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR / CAPTION_COLOR / TEXT_COLOR, DWMWA_COLOR_NONE)
+SetWindowPos(..., SWP_FRAMECHANGED)
 ```
 
-这样可以让 Windows 忽略窗口样式带来的非客户区渲染，压掉仍由 DWM 绘制的系统窗口阴影。该函数只在 `sys.platform == "win32"` 时执行，并吞掉异常，所以不会影响非 Windows 平台或缺少 DWM API 的旧环境。
+这样可以同时解决两个层面的问题：窗口不再覆盖任务栏；即使 Windows 给透明工具窗补上非客户区边框/阴影，也会被原生样式刷新压掉。该函数只在 `sys.platform == "win32"` 时执行，并吞掉异常，所以不会影响非 Windows 平台或缺少 DWM API 的旧环境。
 
 ### 修改位置
 

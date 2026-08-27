@@ -28,6 +28,7 @@ from PyQt5.QtGui import (
 
 CONFIG_FILE = "lyric_config.json"
 APP_ICON_FILE = "cutout.png"
+OVERLAY_EDGE_GUARD_PX = 8
 
 
 def resource_path(filename):
@@ -40,6 +41,19 @@ def app_icon():
     return QIcon(path) if os.path.exists(path) else QIcon()
 
 
+def overlay_work_area():
+    screen = QApplication.primaryScreen()
+    if screen is None:
+        return None
+    rect = screen.availableGeometry()
+    if rect.isNull():
+        rect = screen.geometry()
+    guard = OVERLAY_EDGE_GUARD_PX
+    if guard > 0 and rect.width() > guard * 2 and rect.height() > guard * 2:
+        rect = rect.adjusted(guard, guard, -guard, -guard)
+    return rect
+
+
 def disable_windows_dwm_shadow(widget):
     if sys.platform != "win32":
         return
@@ -47,13 +61,71 @@ def disable_windows_dwm_shadow(widget):
         import ctypes
         from ctypes import wintypes
 
+        user32 = ctypes.windll.user32
+        dwmapi = ctypes.windll.dwmapi
         hwnd = wintypes.HWND(int(widget.winId()))
+
+        if sys.maxsize > 2 ** 32:
+            get_window_long = user32.GetWindowLongPtrW
+            set_window_long = user32.SetWindowLongPtrW
+        else:
+            get_window_long = user32.GetWindowLongW
+            set_window_long = user32.SetWindowLongW
+        get_window_long.argtypes = [wintypes.HWND, ctypes.c_int]
+        get_window_long.restype = ctypes.c_longlong if sys.maxsize > 2 ** 32 else ctypes.c_long
+        set_window_long.argtypes = [wintypes.HWND, ctypes.c_int, get_window_long.restype]
+        set_window_long.restype = get_window_long.restype
+
+        GWL_STYLE = -16
+        GWL_EXSTYLE = -20
+        WS_CAPTION = 0x00C00000
+        WS_THICKFRAME = 0x00040000
+        WS_SYSMENU = 0x00080000
+        WS_MINIMIZEBOX = 0x00020000
+        WS_MAXIMIZEBOX = 0x00010000
+        WS_EX_APPWINDOW = 0x00040000
+        WS_EX_LAYERED = 0x00080000
+        WS_EX_TRANSPARENT = 0x00000020
+        WS_EX_TOOLWINDOW = 0x00000080
+        WS_EX_NOACTIVATE = 0x08000000
+
+        style = get_window_long(hwnd, GWL_STYLE)
+        style &= ~(WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX)
+        set_window_long(hwnd, GWL_STYLE, style)
+
+        ex_style = get_window_long(hwnd, GWL_EXSTYLE)
+        ex_style |= WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
+        ex_style &= ~WS_EX_APPWINDOW
+        set_window_long(hwnd, GWL_EXSTYLE, ex_style)
+
         policy = ctypes.c_int(1)  # DWMNCRP_DISABLED
-        ctypes.windll.dwmapi.DwmSetWindowAttribute(
+        dwmapi.DwmSetWindowAttribute(
             hwnd,
             2,  # DWMWA_NCRENDERING_POLICY
             ctypes.byref(policy),
             ctypes.sizeof(policy),
+        )
+
+        color_none = ctypes.c_uint(0xFFFFFFFE)
+        for attr in (34, 35, 36):  # border, caption, text color on Windows 11
+            try:
+                dwmapi.DwmSetWindowAttribute(
+                    hwnd,
+                    attr,
+                    ctypes.byref(color_none),
+                    ctypes.sizeof(color_none),
+                )
+            except Exception:
+                pass
+
+        SWP_NOSIZE = 0x0001
+        SWP_NOMOVE = 0x0002
+        SWP_NOZORDER = 0x0004
+        SWP_NOACTIVATE = 0x0010
+        SWP_FRAMECHANGED = 0x0020
+        user32.SetWindowPos(
+            hwnd, None, 0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED
         )
     except Exception:
         pass
@@ -1649,13 +1721,20 @@ class LyricWindow(QMainWindow):
             Qt.Tool |
             Qt.WindowTransparentForInput
         )
+        no_focus = getattr(Qt, 'WindowDoesNotAcceptFocus', None)
+        if no_focus is not None:
+            flags |= no_focus
         no_shadow = getattr(Qt, 'NoDropShadowWindowHint', None)
         if no_shadow is not None:
             flags |= no_shadow
         self.setWindowFlags(flags)
         self.setAttribute(Qt.WA_TranslucentBackground)
-        screen = QApplication.primaryScreen().geometry()
-        self.setGeometry(screen)
+        self.setAttribute(Qt.WA_NoSystemBackground)
+        self.setAttribute(Qt.WA_ShowWithoutActivating)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents)
+        screen = overlay_work_area()
+        if screen is not None:
+            self.setGeometry(screen)
         disable_windows_dwm_shadow(self)
         self.font = QFont("Microsoft YaHei", 28, QFont.Bold)
         self.text_color = QColor("#fffeef"); self.stroke_color = QColor("#d8a523")
@@ -1689,8 +1768,8 @@ class LyricWindow(QMainWindow):
         self.persp_y_strength = 0.0003
         self.persp_compensation = 0.03
         self.persp_transform = QTransform()
-        self.screen_w = screen.width()
-        self.screen_h = screen.height()
+        self.screen_w = screen.width() if screen is not None else self.width()
+        self.screen_h = screen.height() if screen is not None else self.height()
         self.pos_x_min = 0
         self.pos_x_max = 100
         self.pos_y_min = 0
@@ -1700,8 +1779,13 @@ class LyricWindow(QMainWindow):
         self.auto_switch_callback = None    # 回调：通知控制面板获取歌词
         self._skip_seconds = 0              # 新歌词需要跳过的秒数
         self._song_finished = False         # 是否已触发结束等待
-        self._song_end_time = 0             # 歌曲结束的时间点      
-        
+        self._song_end_time = 0             # 歌曲结束的时间点
+
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        disable_windows_dwm_shadow(self)
+
 
     def init_char_shakes(self):
         self.char_shakes = make_char_shakes(self.full_lines)
