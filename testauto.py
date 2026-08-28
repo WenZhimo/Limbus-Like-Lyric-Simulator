@@ -2959,7 +2959,13 @@ class ControlPanel(QWidget):
         self.status = QLabel("状态：就绪"); self.status.setAlignment(Qt.AlignCenter)
         self.status.setMaximumWidth(450)
         layout.addWidget(self.status)
-        layout.addWidget(QLabel("MIT License"))
+        license_label = QLabel(
+            "MIT License\n"
+            "图标来源：Pixiv 用户 오릑；未取得使用授权，如有侵权请联系维护者更换。"
+        )
+        license_label.setWordWrap(True)
+        license_label.setAlignment(Qt.AlignCenter)
+        layout.addWidget(license_label)
 
         scroll.setWidget(content); outer_layout.addWidget(scroll)
 

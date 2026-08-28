@@ -469,6 +469,10 @@ Windows exe 外壳图标和 PyQt 运行时窗口图标不是同一个机制：
 
 另外，Windows 资源管理器会缓存同路径、同文件名 exe 的图标。即使 exe 已经写入新图标，资源管理器仍可能暂时显示旧默认图标。
 
+### 图标授权说明
+
+当前图标资源 `cutout.png` / `cutout.ico` 标注来源为 Pixiv 用户 `오릑`，但当前维护者未取得明确使用授权。如原作者或权利方认为存在侵权，请通过仓库联系维护者更换或移除图标。这个说明也同步写入仓库根目录的 `NOTICE.md` 和程序控制面板底部。
+
 ### 修复方法
 
 1. 使用 `cutout.png` 作为源图。
@@ -765,6 +769,7 @@ git diff --check
 ```text
 源码入口: E:\projects\Limbus-Like-Lyric-Simulator\testauto.py
 文档入口: E:\projects\Limbus-Like-Lyric-Simulator\CHANGELOG_NETEASE_SYNC.md
+授权说明: E:\projects\Limbus-Like-Lyric-Simulator\NOTICE.md
 图标资源: E:\projects\Limbus-Like-Lyric-Simulator\cutout.png / cutout.ico
 说明: 本文档记录源码级修复方案；修改源码后需要重新运行上面的 PyInstaller 命令，旧 exe 的 sha256 不再作为当前源码校验依据。
 ```
