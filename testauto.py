@@ -19,7 +19,7 @@ from PyQt5.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QTextEdit, QPushButton, QLabel, QSlider, QColorDialog, QSpinBox,
     QFontComboBox, QComboBox, QCheckBox, QInputDialog, QMessageBox,
-    QDoubleSpinBox, QScrollArea
+    QDoubleSpinBox, QScrollArea, QAction, QMenu, QSystemTrayIcon
 )
 from PyQt5.QtCore import Qt, QTimer, QRectF, QThread, pyqtSignal
 from PyQt5.QtGui import (
@@ -28,6 +28,10 @@ from PyQt5.QtGui import (
 
 CONFIG_FILE = "lyric_config.json"
 APP_ICON_FILE = "cutout.png"
+CLOSE_ACTION_ASK = "ask"
+CLOSE_ACTION_EXIT = "exit"
+CLOSE_ACTION_TRAY = "tray"
+VALID_CLOSE_ACTIONS = {CLOSE_ACTION_ASK, CLOSE_ACTION_EXIT, CLOSE_ACTION_TRAY}
 OVERLAY_EDGE_GUARD_PX = 8
 LYRIC_MAX_LINE_WIDTH_RATIO = 0.56
 LYRIC_MAX_LINE_WIDTH_PX = 1180
@@ -1484,6 +1488,7 @@ def save_all_config(panel, presets, players):
             'pos_y_min': panel.pos_y_min_s.value(),
             'pos_y_max': panel.pos_y_max_s.value(),
             'auto_switch': panel.auto_switch_check.isChecked(),
+            'close_action': panel.close_action,
         },
         'presets': presets,
         'players': players
@@ -2329,6 +2334,110 @@ class ControlPanel(QWidget):
     def lyric_mode(self):
         return self.lyric_mode_combo.currentData() if hasattr(self, 'lyric_mode_combo') else 'original'
 
+    def setup_tray_icon(self):
+        self.tray_icon = None
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            return
+
+        self.tray_icon = QSystemTrayIcon(app_icon(), self)
+        self.tray_icon.setToolTip("歌词字幕器")
+
+        tray_menu = QMenu(self)
+        show_action = QAction("显示控制面板", self)
+        hide_action = QAction("隐藏到托盘", self)
+        stop_action = QAction("停止歌词", self)
+        exit_action = QAction("退出程序", self)
+
+        show_action.triggered.connect(self.restore_from_tray)
+        hide_action.triggered.connect(self.hide_to_tray)
+        stop_action.triggered.connect(self.stop)
+        exit_action.triggered.connect(self.quit_from_tray)
+
+        tray_menu.addAction(show_action)
+        tray_menu.addAction(hide_action)
+        tray_menu.addSeparator()
+        tray_menu.addAction(stop_action)
+        tray_menu.addSeparator()
+        tray_menu.addAction(exit_action)
+
+        self.tray_icon.setContextMenu(tray_menu)
+        self.tray_icon.activated.connect(self.on_tray_activated)
+        self.tray_icon.show()
+
+    def can_minimize_to_tray(self):
+        return self.tray_icon is not None and self.tray_icon.isVisible()
+
+    def on_tray_activated(self, reason):
+        if reason in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick):
+            self.restore_from_tray()
+
+    def restore_from_tray(self):
+        self.show()
+        self.setWindowState((self.windowState() & ~Qt.WindowMinimized) | Qt.WindowActive)
+        self.raise_()
+        self.activateWindow()
+
+    def hide_to_tray(self):
+        if not self.can_minimize_to_tray():
+            return False
+        save_all_config(self, self.presets, self.players)
+        self.hide()
+        if not self.tray_notice_shown:
+            self.tray_icon.showMessage(
+                "歌词字幕器仍在运行",
+                "可从系统托盘图标恢复控制面板或退出程序。",
+                QSystemTrayIcon.Information,
+                3000
+            )
+            self.tray_notice_shown = True
+        return True
+
+    def quit_from_tray(self):
+        self.is_quitting = True
+        self.close()
+
+    def ask_close_action(self):
+        msg = QMessageBox(self)
+        msg.setIcon(QMessageBox.Question)
+        msg.setWindowTitle("关闭程序")
+        msg.setText("关闭控制面板时，你想直接退出还是最小化到系统托盘？")
+        msg.setInformativeText("最小化到托盘后，歌词同步会继续运行；右键托盘图标可退出。")
+
+        remember_check = QCheckBox("不再询问，记住我的选择")
+        msg.setCheckBox(remember_check)
+
+        tray_button = msg.addButton("最小化到托盘", QMessageBox.AcceptRole)
+        exit_button = msg.addButton("直接关闭", QMessageBox.DestructiveRole)
+        cancel_button = msg.addButton("取消", QMessageBox.RejectRole)
+        msg.setDefaultButton(tray_button)
+        msg.exec_()
+
+        clicked = msg.clickedButton()
+        if clicked == cancel_button:
+            return None
+
+        action = CLOSE_ACTION_TRAY if clicked == tray_button else CLOSE_ACTION_EXIT
+        if action == CLOSE_ACTION_TRAY and not self.can_minimize_to_tray():
+            QMessageBox.warning(self, "系统托盘不可用", "当前系统托盘不可用，程序将直接关闭。")
+            return CLOSE_ACTION_EXIT
+
+        if remember_check.isChecked():
+            self.close_action = action
+            save_all_config(self, self.presets, self.players)
+        return action
+
+    def shutdown_application(self):
+        save_all_config(self, self.presets, self.players)
+        self.sync_timer.stop()
+        if self.media_worker:
+            self.media_worker.stop()
+            self.media_worker.wait(1500)
+        for worker in list(self.fetch_workers):
+            worker.wait(1500)
+        if self.tray_icon:
+            self.tray_icon.hide()
+        self.lyric_window.close()
+
     def pause_lyrics_until_fetch(self, message=None):
         self.loaded_track_key = None
         self.loaded_song_id = None
@@ -2666,6 +2775,12 @@ class ControlPanel(QWidget):
         all_data = load_all_config()
         self.presets = all_data['presets']; self.players = all_data.get('players', dict(DEFAULT_PLAYERS))
         settings = all_data['settings']
+        self.close_action = settings.get('close_action', CLOSE_ACTION_ASK)
+        if self.close_action not in VALID_CLOSE_ACTIONS:
+            self.close_action = CLOSE_ACTION_ASK
+        self.is_quitting = False
+        self.tray_notice_shown = False
+        self.tray_icon = None
         self.lyric_window = LyricWindow(); self.lyric_window.show()
         self.lyric_window.auto_switch_callback = self.on_auto_switch
         outer_layout = QVBoxLayout(self); outer_layout.setContentsMargins(0, 0, 0, 0)
@@ -2968,6 +3083,7 @@ class ControlPanel(QWidget):
         layout.addWidget(license_label)
 
         scroll.setWidget(content); outer_layout.addWidget(scroll)
+        self.setup_tray_icon()
 
         screen = QApplication.primaryScreen().geometry()
         screen_h = screen.height()
@@ -3185,18 +3301,31 @@ class ControlPanel(QWidget):
         self.loaded_track_key = None
         self.loaded_song_id = None
         self.lyric_window.stop_lyric(); self.status.setText("状态：已停止")
+
     def closeEvent(self, event):
-        save_all_config(self, self.presets, self.players)
-        self.sync_timer.stop()
-        if self.media_worker:
-            self.media_worker.stop()
-            self.media_worker.wait(1500)
-        for worker in list(self.fetch_workers):
-            worker.wait(1500)
-        self.lyric_window.close(); event.accept()
+        action = self.close_action if self.close_action in VALID_CLOSE_ACTIONS else CLOSE_ACTION_ASK
+        if not self.is_quitting:
+            if action == CLOSE_ACTION_ASK:
+                action = self.ask_close_action()
+                if action is None:
+                    event.ignore()
+                    return
+            if action == CLOSE_ACTION_TRAY:
+                if self.hide_to_tray():
+                    event.ignore()
+                    return
+                QMessageBox.warning(self, "系统托盘不可用", "当前系统托盘不可用，程序将直接关闭。")
+
+        self.is_quitting = True
+        self.shutdown_application()
+        event.accept()
+        app = QApplication.instance()
+        if app:
+            QTimer.singleShot(0, app.quit)
 
 if __name__ == "__main__":
     app = QApplication(sys.argv)
+    app.setQuitOnLastWindowClosed(False)
     app.setWindowIcon(app_icon())
     panel = ControlPanel()
     screen = app.primaryScreen().geometry()
