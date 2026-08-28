@@ -1577,10 +1577,14 @@ def build_display_lrc(lrc_text, tlyric_text, lyric_mode='original'):
     return "\n".join(output)
 
 
+def make_title_artist_key(title, artist):
+    return f"{LyricSearchEngine._normalize(title)}|{LyricSearchEngine._normalize(artist)}"
+
+
 def make_track_key(title, artist, song_id=None):
     if LyricSearchEngine._valid_song_id(song_id):
         return f"id:{str(song_id).strip()}"
-    return f"{LyricSearchEngine._normalize(title)}|{LyricSearchEngine._normalize(artist)}"
+    return make_title_artist_key(title, artist)
 
 # ==================== 绘制工具 ====================
 def make_char_shakes(lines):
@@ -2440,6 +2444,9 @@ class ControlPanel(QWidget):
 
     def pause_lyrics_until_fetch(self, message=None):
         self.loaded_track_key = None
+        self.loaded_track_fallback_key = None
+        self.loaded_track_title = ''
+        self.loaded_track_artist = ''
         self.loaded_song_id = None
         self.lyric_window.stop_lyric()
         if message:
@@ -2453,10 +2460,26 @@ class ControlPanel(QWidget):
         artist = self.media_snapshot.get('artist', '')
         song_id = self.media_snapshot.get('song_id')
         key = make_track_key(title, artist, song_id)
+        fallback_key = make_title_artist_key(title, artist)
         if not key.strip('|'):
             return
 
-        if self.loaded_track_key == key:
+        if self._snapshot_matches_track(
+            self.media_snapshot,
+            self.loaded_track_key,
+            getattr(self, 'loaded_track_fallback_key', None),
+            self.loaded_song_id,
+            getattr(self, 'loaded_track_title', ''),
+            getattr(self, 'loaded_track_artist', '')
+        ):
+            if self._song_id_text(song_id):
+                self.loaded_song_id = self._song_id_text(song_id)
+                self.loaded_track_key = key
+            elif not self.loaded_track_key:
+                self.loaded_track_key = key
+            self.loaded_track_fallback_key = fallback_key
+            self.current_track_key = key
+            self.current_track_fallback_key = fallback_key
             self._apply_external_sync_position(
                 self.media_snapshot.get('position_ms', 0),
                 self.media_snapshot.get('playing', True),
@@ -2466,6 +2489,7 @@ class ControlPanel(QWidget):
 
         if key != self.current_track_key:
             self.current_track_key = key
+            self.current_track_fallback_key = fallback_key
             should_sync = (
                 self.source_combo.currentText() == "网易云" and
                 (self.auto_switch_check.isChecked() or self.player_sync_enabled)
@@ -2499,18 +2523,87 @@ class ControlPanel(QWidget):
         }
         return ranks.get(source, 1)
 
-    def _latest_snapshot_for_key(self, key):
-        snapshot = self.media_snapshot or {}
-        if not snapshot.get('available'):
-            return None
-        snapshot_key = make_track_key(
-            snapshot.get('title', ''),
-            snapshot.get('artist', ''),
-            snapshot.get('song_id')
+    @staticmethod
+    def _song_id_text(song_id):
+        return str(song_id).strip() if LyricSearchEngine._valid_song_id(song_id) else None
+
+    @staticmethod
+    def _same_title_artist_pair(left_title, left_artist, right_title, right_artist):
+        left_title_n = LyricSearchEngine._normalize(left_title)
+        right_title_n = LyricSearchEngine._normalize(right_title)
+        if not left_title_n or not right_title_n:
+            return False
+        title_matches = (
+            left_title_n == right_title_n or
+            left_title_n in right_title_n or
+            right_title_n in left_title_n
         )
-        if snapshot_key != key:
-            return None
-        return snapshot
+        if not title_matches:
+            return False
+
+        left_artist_n = LyricSearchEngine._normalize(left_artist)
+        right_artist_n = LyricSearchEngine._normalize(right_artist)
+        if not left_artist_n or not right_artist_n:
+            return True
+        return (
+            left_artist_n == right_artist_n or
+            left_artist_n in right_artist_n or
+            right_artist_n in left_artist_n
+        )
+
+    def _snapshot_matches_track(self, snapshot, key=None, fallback_key=None,
+                                song_id=None, title='', artist=''):
+        if not snapshot or not snapshot.get('available'):
+            return False
+
+        snapshot_song_id = snapshot.get('song_id')
+        requested_song_id = self._song_id_text(song_id)
+        snapshot_song_id_text = self._song_id_text(snapshot_song_id)
+        if requested_song_id and snapshot_song_id_text:
+            if requested_song_id != snapshot_song_id_text:
+                return False
+            return True
+
+        snapshot_title = snapshot.get('title', '')
+        snapshot_artist = snapshot.get('artist', '')
+        snapshot_key = make_track_key(snapshot_title, snapshot_artist, snapshot_song_id)
+        snapshot_fallback_key = make_title_artist_key(snapshot_title, snapshot_artist)
+        candidate_keys = {value for value in (key, fallback_key) if value}
+        if snapshot_key in candidate_keys or snapshot_fallback_key in candidate_keys:
+            return True
+        return self._same_title_artist_pair(title, artist, snapshot_title, snapshot_artist)
+
+    def _latest_snapshot_for_key(self, key, fallback_key=None, song_id=None,
+                                 title='', artist=''):
+        snapshot = self.media_snapshot or {}
+        if self._snapshot_matches_track(snapshot, key, fallback_key, song_id, title, artist):
+            return snapshot
+        return None
+
+    def _auto_fetch_context_is_current(self, key, context, song_id=None):
+        fallback_key = context.get('fallback_key')
+        if not fallback_key:
+            fallback_key = make_title_artist_key(
+                context.get('title', ''),
+                context.get('artist', '')
+            )
+        requested_song_id = self._song_id_text(song_id or context.get('song_id'))
+        snapshot = self.media_snapshot or {}
+        snapshot_song_id = self._song_id_text(snapshot.get('song_id'))
+        if snapshot.get('available') and requested_song_id and snapshot_song_id:
+            if requested_song_id != snapshot_song_id:
+                return False
+        if key and key == self.current_track_key:
+            return True
+        if fallback_key and fallback_key == getattr(self, 'current_track_fallback_key', None):
+            return True
+        return self._latest_snapshot_for_key(
+            key,
+            fallback_key,
+            song_id or context.get('song_id'),
+            context.get('title', ''),
+            context.get('artist', '')
+        ) is not None
 
     def _resolve_auto_start_position(self, key, context, result, duration_ms):
         position_ms = int(context.get('position_ms') or 0)
@@ -2518,7 +2611,13 @@ class ControlPanel(QWidget):
         source = context.get('position_source') or 'context'
         playing = (self.media_snapshot or {}).get('playing', True)
 
-        snapshot = self._latest_snapshot_for_key(key)
+        snapshot = self._latest_snapshot_for_key(
+            key,
+            context.get('fallback_key'),
+            result.get('song_id') or context.get('song_id'),
+            context.get('title', ''),
+            context.get('artist', '')
+        )
         if snapshot:
             latest_source = snapshot.get('position_source')
             latest_position = int(snapshot.get('position_ms') or 0)
@@ -2529,7 +2628,7 @@ class ControlPanel(QWidget):
                 duration_ms = int(snapshot.get('duration_ms') or duration_ms)
             playing = snapshot.get('playing', playing)
 
-        song_id = result.get('song_id')
+        song_id = result.get('song_id') or context.get('song_id')
         if song_id and self.source_combo.currentText() == "网易云" and self.media_worker:
             history_progress = self.media_worker._netease_history_progress_by_id(
                 song_id, playing=playing)
@@ -2557,7 +2656,13 @@ class ControlPanel(QWidget):
         if not self.loaded_track_key or not self.lyric_window.use_external_sync:
             return None
 
-        snapshot = self._latest_snapshot_for_key(self.loaded_track_key)
+        snapshot = self._latest_snapshot_for_key(
+            self.loaded_track_key,
+            getattr(self, 'loaded_track_fallback_key', None),
+            self.loaded_song_id,
+            getattr(self, 'loaded_track_title', ''),
+            getattr(self, 'loaded_track_artist', '')
+        )
         position_ms = 0
         duration_ms = self.lyric_window.song_duration or 0
         source = 'none'
@@ -2616,11 +2721,28 @@ class ControlPanel(QWidget):
         source = self.source_combo.currentText()
         lyric_mode = self.lyric_mode()
         key = make_track_key(song, artist, song_id)
+        fallback_key = make_title_artist_key(song, artist)
         if auto and key.strip('|'):
             self.current_track_key = key
+            self.current_track_fallback_key = fallback_key
         if not force and key in self.pending_track_keys:
             return
-        if auto and not force and key == self.loaded_track_key:
+        already_loaded = (
+            auto and not force and self._snapshot_matches_track(
+                {
+                    'available': True,
+                    'title': song,
+                    'artist': artist,
+                    'song_id': song_id
+                },
+                self.loaded_track_key,
+                getattr(self, 'loaded_track_fallback_key', None),
+                self.loaded_song_id,
+                getattr(self, 'loaded_track_title', ''),
+                getattr(self, 'loaded_track_artist', '')
+            )
+        )
+        if already_loaded:
             playing = (self.media_snapshot or {}).get('playing', True)
             self._apply_external_sync_position(
                 position_ms or 0, playing, duration_ms or 0,
@@ -2635,6 +2757,9 @@ class ControlPanel(QWidget):
             'position_ms': position_ms or 0,
             'duration_ms': duration_ms or 0,
             'song_id': str(song_id).strip() if LyricSearchEngine._valid_song_id(song_id) else None,
+            'fallback_key': fallback_key,
+            'title': song,
+            'artist': artist or '',
             'position_source': (self.media_snapshot or {}).get('position_source'),
             'started_at': time.time()
         }
@@ -2657,7 +2782,7 @@ class ControlPanel(QWidget):
         song_id = context.get('song_id') or result.get('song_id')
         key = context.get('key') or make_track_key(
             result.get('requested_song'), result.get('requested_artist'), song_id)
-        if not context.get('auto') or key != self.current_track_key:
+        if not context.get('auto') or not self._auto_fetch_context_is_current(key, context, song_id):
             return
         attempts = self.fetch_retry_counts.get(key, 0)
         if attempts >= 5:
@@ -2671,7 +2796,7 @@ class ControlPanel(QWidget):
         artist = result.get('requested_artist', '')
         self.status.setText(f"状态：歌词获取失败，{delay_ms // 1000}s 后重试：{result.get('error')}")
         def retry_current_track():
-            if key != self.current_track_key:
+            if not self._auto_fetch_context_is_current(key, context, song_id):
                 return
             self.begin_lyric_fetch(
                 song, artist, auto=True,
@@ -2692,7 +2817,7 @@ class ControlPanel(QWidget):
             result.get('requested_song'), result.get('requested_artist'), song_id)
         self.pending_track_keys.discard(key)
 
-        if context.get('auto') and key != self.current_track_key:
+        if context.get('auto') and not self._auto_fetch_context_is_current(key, context, song_id):
             return
 
         if not result.get('ok'):
@@ -2708,8 +2833,27 @@ class ControlPanel(QWidget):
             start_position_ms, duration, start_source = self._resolve_auto_start_position(
                 key, context, result, duration)
         self.fetch_retry_counts.pop(key, None)
-        self.loaded_track_key = key
-        self.loaded_song_id = song_id or result.get('song_id')
+        loaded_title = result.get('matched_title') or result.get('requested_song') or context.get('title', '')
+        loaded_artist = result.get('matched_artist') or result.get('requested_artist') or context.get('artist', '')
+        snapshot = self._latest_snapshot_for_key(
+            key,
+            context.get('fallback_key'),
+            song_id,
+            context.get('title', ''),
+            context.get('artist', '')
+        )
+        if snapshot:
+            loaded_title = snapshot.get('title') or loaded_title
+            loaded_artist = snapshot.get('artist') or loaded_artist
+            song_id = snapshot.get('song_id') or song_id
+        self.loaded_song_id = self._song_id_text(song_id) or self._song_id_text(result.get('song_id'))
+        self.loaded_track_key = make_track_key(loaded_title, loaded_artist, self.loaded_song_id)
+        self.loaded_track_fallback_key = make_title_artist_key(loaded_title, loaded_artist)
+        self.loaded_track_title = loaded_title
+        self.loaded_track_artist = loaded_artist
+        if context.get('auto') and self.loaded_track_key.strip('|'):
+            self.current_track_key = self.loaded_track_key
+            self.current_track_fallback_key = self.loaded_track_fallback_key
         self.text_input.setPlainText(result.get('text', ''))
         self.lyric_window.song_duration = duration
         matched = result.get('matched_title') or result.get('requested_song')
@@ -2745,7 +2889,10 @@ class ControlPanel(QWidget):
         loop:                {w.loop}
         current_line:        {w.current_line}
         current_track_key:    {self.current_track_key}
+        current_fallback_key: {self.current_track_fallback_key}
         loaded_track_key:     {self.loaded_track_key}
+        loaded_fallback_key:  {self.loaded_track_fallback_key}
+        loaded_song_id:       {self.loaded_song_id}
         timeline 长度:       {len(w.lyric_timeline)}
         start_time:          {w.start_time}
         elapsed:             {time.time() * 1000 - w.start_time if w.start_time > 0 else 0:.0f} ms
@@ -2763,9 +2910,14 @@ class ControlPanel(QWidget):
         self.current_glow_color = QColor("#d8a523")
         self.media_snapshot = {}
         self.current_track_key = None
+        self.current_track_fallback_key = None
         self.loaded_track_key = None
+        self.loaded_track_fallback_key = None
+        self.loaded_track_title = ''
+        self.loaded_track_artist = ''
         self.loaded_song_id = None
         self.player_sync_enabled = False
+        self.waiting_initial_snapshot_fetch = False
         self.pending_track_keys = set()
         self.fetch_retry_counts = {}
         self.fetch_workers = []
@@ -3210,6 +3362,21 @@ class ControlPanel(QWidget):
             self.loop_check.setChecked(False)
             self.loop_check.blockSignals(False)
             self.lyric_window.loop = False
+            if (
+                not (self.media_snapshot or {}).get('available') and
+                not self.waiting_initial_snapshot_fetch
+            ):
+                self.waiting_initial_snapshot_fetch = True
+                self.status.setText("状态：正在等待网易云播放状态...")
+
+                def fetch_after_snapshot_tick():
+                    if self.is_quitting:
+                        return
+                    self.waiting_initial_snapshot_fetch = False
+                    LyricFetcher.fetch_and_set(self, auto=True, force=True)
+
+                QTimer.singleShot(650, fetch_after_snapshot_tick)
+                return
         LyricFetcher.fetch_and_set(
             self, auto=sync_current_player, force=sync_current_player
         )
@@ -3299,6 +3466,9 @@ class ControlPanel(QWidget):
     def stop(self):
         self.player_sync_enabled = False
         self.loaded_track_key = None
+        self.loaded_track_fallback_key = None
+        self.loaded_track_title = ''
+        self.loaded_track_artist = ''
         self.loaded_song_id = None
         self.lyric_window.stop_lyric(); self.status.setText("状态：已停止")
 
