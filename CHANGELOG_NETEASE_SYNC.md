@@ -14,6 +14,7 @@
 | P1-3 | 原文/翻译不能同时显示                      | 原版把 `lrc` 与 `tlyric` 当作二选一文本                | 按时间戳合并 `lrc` 与 `tlyric`，UI 支持多行歌词                                           |
 | P2-1 | 程序/exe 图标不一致                        | exe 外壳图标和运行时窗口图标是两个路径                 | `--icon cutout.ico` 写 exe 图标，`--add-data cutout.png` 供 PyQt 运行时加载               |
 | P2-2 | 悬浮窗在任务栏区域留下系统窗口阴影          | 全屏透明顶层窗口覆盖任务栏，且 Qt/DWM 仍可能绘制边缘阴影 | 使用 `availableGeometry()` 避开任务栏，并刷新无边框/无激活/无阴影原生窗口样式           |
+| P2-3 | 歌词从屏幕边缘开始或长句横穿屏幕            | 随机的是绘制起点，不考虑整句文字外框；长句没有自动换行 | 先按字体度量自动换行，再按歌词块边界选择安全随机落点                                      |
 
 ## 改动地图
 
@@ -21,22 +22,24 @@
 
 | 功能                            | 当前代码入口                                                       |
 | ------------------------------- | ------------------------------------------------------------------ |
-| 网易云 songId 歌词入口          | `testauto.py:322` `LyricSearchEngine.search_netease_by_id()`       |
-| 网易云搜索 fallback             | `testauto.py:438` `LyricSearchEngine.search_netease()`             |
-| 纯音乐/无歌词识别               | `testauto.py:211` `LyricSearchEngine._looks_like_no_lyrics()`      |
-| 网易云播放状态 worker           | `testauto.py:627` `NeteaseMediaSessionWorker`                      |
-| 启动网易云日志检测器            | `testauto.py:662` `_start_cloudmusic_detector()`                   |
-| 将日志状态转为统一 snapshot     | `testauto.py:687` `_cloudmusic_detector_snapshot()`                |
-| 合并 SMTC、elog、history、clock | `testauto.py:1188` `_build_snapshot()`                             |
-| 双语 LRC 生成                   | `testauto.py:1546` `build_display_lrc()`                           |
-| 同句内字进度更新                | `testauto.py:1915` `LyricWindow._start_line()`                     |
-| 外部进度驱动                    | `testauto.py:1970` `LyricWindow.set_external_position()`           |
-| 失败/待获取时暂停显示           | `testauto.py:2186` `ControlPanel.pause_lyrics_until_fetch()`       |
-| 外部进度强制 seek 判断          | `testauto.py:2339` `ControlPanel._apply_external_sync_position()`  |
-| 250ms 周期同步                  | `testauto.py:2351` `ControlPanel.sync_current_playback_position()` |
-| 歌词模式下拉                    | `testauto.py:2621` 到 `testauto.py:2625`                           |
+| 网易云 songId 歌词入口          | `testauto.py:328` `LyricSearchEngine.search_netease_by_id()`       |
+| 网易云搜索 fallback             | `testauto.py:444` `LyricSearchEngine.search_netease()`             |
+| 纯音乐/无歌词识别               | `testauto.py:217` `LyricSearchEngine._looks_like_no_lyrics()`      |
+| 网易云播放状态 worker           | `testauto.py:633` `NeteaseMediaSessionWorker`                      |
+| 启动网易云日志检测器            | `testauto.py:668` `_start_cloudmusic_detector()`                   |
+| 将日志状态转为统一 snapshot     | `testauto.py:693` `_cloudmusic_detector_snapshot()`                |
+| 合并 SMTC、elog、history、clock | `testauto.py:1194` `_build_snapshot()`                             |
+| 双语 LRC 生成                   | `testauto.py:1552` `build_display_lrc()`                           |
+| 同句内字进度更新                | `testauto.py:2025` `LyricWindow._start_line()`                     |
+| 外部进度驱动                    | `testauto.py:2080` `LyricWindow.set_external_position()`           |
+| 失败/待获取时暂停显示           | `testauto.py:2332` `ControlPanel.pause_lyrics_until_fetch()`       |
+| 外部进度强制 seek 判断          | `testauto.py:2485` `ControlPanel._apply_external_sync_position()`  |
+| 250ms 周期同步                  | `testauto.py:2497` `ControlPanel.sync_current_playback_position()` |
+| 歌词模式下拉                    | `testauto.py:2767` 到 `testauto.py:2771`                           |
 | 程序图标资源                    | `testauto.py:30` `APP_ICON_FILE = "cutout.png"`                    |
-| 悬浮窗窗口阴影禁用              | `testauto.py:44` `overlay_work_area()` / `testauto.py:57` `disable_windows_dwm_shadow()` / `LyricWindow.__init__()` |
+| 悬浮窗窗口阴影禁用              | `testauto.py:50` `overlay_work_area()` / `testauto.py:63` `disable_windows_dwm_shadow()` / `LyricWindow.__init__()` |
+| 歌词自动换行                    | `testauto.py:1606` `wrap_lyric_line_to_width()` / `LyricWindow._wrap_display_lines()` |
+| 歌词安全随机落点                | `testauto.py:1653` `lyric_block_bounds()` / `testauto.py:2151` `_bounded_origin()` / `place_randomly()` |
 | 独立效果测试窗阴影禁用          | `effect.py:12` `overlay_work_area()` / `effect.py:25` `disable_windows_dwm_shadow()` / `TestWindow.__init__()` |
 
 ## 新增依赖
@@ -575,6 +578,54 @@ SetWindowPos(..., SWP_FRAMECHANGED)
 - 独立效果测试窗：`effect.py` 的 `TestWindow.__init__()`。
 
 
+## 问题 P2-3：歌词从屏幕边缘开始或长句横穿屏幕
+
+### 症状
+
+部分歌词会从屏幕左/右边缘开始绘制，导致大部分文字跑出屏幕；遇到很长的歌词或双语翻译时，一整排大字横在屏幕中间，可读性和观感都很差。
+
+### 原因
+
+原版 `place_randomly()` 只随机选择绘制起点：
+
+```python
+self.x = random.randint(int(sw * px_min / 100), int(sw * px_max / 100))
+self.y = random.randint(int(sh * py_min / 100), int(sh * py_max / 100))
+```
+
+但 `draw_lyric_lines()` 是从这个起点继续向右逐字绘制的。也就是说，随机点在屏幕内不等于整句歌词在屏幕内；如果起点靠近右侧，整句歌词就会大面积越界。长句问题也来自同一处：原版没有根据字体度量做自动换行，所有内容都作为一行绘制。
+
+### 修复方法
+
+第一步是在设置当前歌词行时就按当前字体、字号、字距计算最大行宽，并自动换行：
+
+```python
+def _set_current_lines(self, lines):
+    self.full_lines = self._wrap_display_lines(lines)
+    self.full_text = "\n".join(self.full_lines)
+    self.init_char_shakes()
+```
+
+当前默认最大行宽取工作区宽度的 56%，并设置 1180px 上限、420px 下限。中文长句会按字符拆分；英文长句优先在空格处断行，过长单词才按字符拆分。
+
+第二步是在随机落点前，用 `QPainterPath` 计算整块歌词的真实绘制边界：
+
+```python
+bounds = lyric_block_bounds(
+    self.full_lines, self.font, self.angle, self.spacing,
+    self.stroke_width, self.glow, self.glow_size, self.shake_intensity
+)
+```
+
+第三步是在用户设置的位置范围内优先随机，但会根据整块歌词边界把起点收回可见区。当前允许少量越界：最多 72px，或文字块宽/高的 12%，取较小值。这样保留一点“从边缘飞出”的随机感，但不会出现整句大半截在屏幕外。
+
+### 修改位置
+
+- 自动换行：`testauto.py` 的 `wrap_lyric_line_to_width()`、`wrap_lyric_lines_to_width()`、`LyricWindow._wrap_display_lines()`。
+- 边界测量：`testauto.py` 的 `lyric_block_bounds()`。
+- 安全落点：`testauto.py` 的 `LyricWindow._bounded_origin()` 和 `LyricWindow.place_randomly()`。
+
+
 ## 播放进度架构建议
 
 建议把播放器状态抽象成统一 snapshot，不要让 UI 直接知道每个来源的细节。
@@ -657,7 +708,8 @@ position_ms = now_ms - playtime
 8. 修改 `LyricWindow`，让歌词由外部 `position_ms` 驱动。
 9. 修复同一句歌词内反复同步导致的字动画重置。
 10. 加入双语 LRC 合并和四种显示模式。
-11. 最后处理 PyInstaller 打包、图标资源和 exe 验证。
+11. 加入歌词自动换行和基于文字块边界的安全随机落点。
+12. 最后处理 PyInstaller 打包、图标资源和 exe 验证。
 
 ## 回归测试清单
 
@@ -677,6 +729,8 @@ position_ms = now_ms - playtime
 | 纯中文歌词                     | 原文模式正常                                        |
 | 英文歌带翻译                   | 双语模式显示上下两行                                |
 | 部分行缺翻译                   | 双语模式保留原文，有翻译则补第二行                  |
+| 超长中文/英文歌词              | 自动拆成多行，不形成一整排横贯屏幕的大字            |
+| 歌词随机到屏幕边缘             | 允许少量越界，但不会让大部分内容跑出屏幕            |
 | exe 启动                       | 无控制台窗口，窗口图标加载正常                      |
 | 资源管理器 exe 图标            | 若显示旧图标，先用系统 API 验证内嵌图标，再判断缓存 |
 

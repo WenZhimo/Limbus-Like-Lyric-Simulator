@@ -29,6 +29,12 @@ from PyQt5.QtGui import (
 CONFIG_FILE = "lyric_config.json"
 APP_ICON_FILE = "cutout.png"
 OVERLAY_EDGE_GUARD_PX = 8
+LYRIC_MAX_LINE_WIDTH_RATIO = 0.56
+LYRIC_MAX_LINE_WIDTH_PX = 1180
+LYRIC_MIN_LINE_WIDTH_PX = 420
+LYRIC_SAFE_MARGIN_PX = 64
+LYRIC_ALLOWED_OVERFLOW_RATIO = 0.12
+LYRIC_ALLOWED_OVERFLOW_PX = 72
 
 
 def resource_path(filename):
@@ -1585,6 +1591,94 @@ def update_char_shakes(char_shakes, intensity):
             shake['y'] += (shake['target_y'] - shake['y']) * 0.3
 
 
+def clamp_value(value, minimum, maximum):
+    if minimum > maximum:
+        return value
+    return max(minimum, min(maximum, value))
+
+
+def lyric_text_width(text, font_metrics, spacing):
+    if not text:
+        return 0
+    return sum(font_metrics.horizontalAdvance(ch) for ch in text) + max(0, len(text) - 1) * spacing
+
+
+def wrap_lyric_line_to_width(line, font_metrics, spacing, max_width):
+    line = str(line).strip()
+    if not line:
+        return []
+    if max_width <= 0 or lyric_text_width(line, font_metrics, spacing) <= max_width:
+        return [line]
+
+    wrapped = []
+    current = ""
+    last_space = -1
+    index = 0
+    while index < len(line):
+        ch = line[index]
+        candidate = current + ch
+        if not current or lyric_text_width(candidate, font_metrics, spacing) <= max_width:
+            current = candidate
+            if ch.isspace():
+                last_space = len(current) - 1
+            index += 1
+            continue
+
+        if last_space > 0:
+            segment = current[:last_space].strip()
+            remainder = current[last_space + 1:].lstrip()
+            if segment:
+                wrapped.append(segment)
+            current = remainder
+        else:
+            segment = current.strip()
+            if segment:
+                wrapped.append(segment)
+            current = ""
+        last_space = -1
+
+    if current.strip():
+        wrapped.append(current.strip())
+    return wrapped or [line]
+
+
+def wrap_lyric_lines_to_width(lines, font, spacing, max_width):
+    font_metrics = QFontMetrics(QFont(font))
+    wrapped = []
+    for line in normalize_lyric_lines(lines):
+        wrapped.extend(wrap_lyric_line_to_width(line, font_metrics, spacing, max_width))
+    return wrapped
+
+
+def lyric_block_bounds(lines, font, angle, spacing, stroke_width=0,
+                       glow=False, glow_size=0, shake_intensity=0):
+    lines = normalize_lyric_lines(lines)
+    if not lines:
+        return QRectF(0, 0, 0, 0)
+
+    font = QFont(font)
+    fm = QFontMetrics(font)
+    th = fm.height()
+    line_gap = th * 1.25
+    angle_rad = math.radians(angle)
+    path = QPainterPath()
+
+    for line_idx, line in enumerate(lines):
+        cursor = 0
+        base_y = line_idx * line_gap
+        for ch in line:
+            ox = cursor * math.cos(angle_rad)
+            oy = base_y + cursor * math.sin(angle_rad)
+            path.addText(ox, oy + th / 3, font, ch)
+            cursor += fm.horizontalAdvance(ch) + spacing
+
+    pad = max(8, int(stroke_width * 4))
+    if glow:
+        pad += int(glow_size)
+    pad += int(shake_intensity) + 6
+    return path.boundingRect().adjusted(-pad, -pad, pad, pad)
+
+
 def total_line_chars(lines):
     return sum(len(line) for line in lines)
 
@@ -1787,11 +1881,27 @@ class LyricWindow(QMainWindow):
         disable_windows_dwm_shadow(self)
 
 
+    def _max_display_line_width(self):
+        usable_width = max(1, self.width() - LYRIC_SAFE_MARGIN_PX * 2)
+        target_width = min(
+            usable_width,
+            int(self.width() * LYRIC_MAX_LINE_WIDTH_RATIO),
+            LYRIC_MAX_LINE_WIDTH_PX,
+        )
+        if usable_width >= LYRIC_MIN_LINE_WIDTH_PX:
+            return max(LYRIC_MIN_LINE_WIDTH_PX, target_width)
+        return usable_width
+
+    def _wrap_display_lines(self, lines):
+        return wrap_lyric_lines_to_width(
+            lines, self.font, self.spacing, self._max_display_line_width()
+        )
+
     def init_char_shakes(self):
         self.char_shakes = make_char_shakes(self.full_lines)
 
     def _set_current_lines(self, lines):
-        self.full_lines = normalize_lyric_lines(lines)
+        self.full_lines = self._wrap_display_lines(lines)
         self.full_text = "\n".join(self.full_lines)
         self.init_char_shakes()
 
@@ -2031,16 +2141,52 @@ class LyricWindow(QMainWindow):
         self.persp_transform.setMatrix(scale_x, 0, persp_x,
                                        0, 1, persp_y,
                                        0, 0, 1)
+
+    def _lyric_bounds(self):
+        return lyric_block_bounds(
+            self.full_lines, self.font, self.angle, self.spacing,
+            self.stroke_width, self.glow, self.glow_size, self.shake_intensity
+        )
+
+    def _bounded_origin(self, block_min, block_max, range_min, range_max, canvas_size):
+        range_min, range_max = sorted((range_min, range_max))
+        block_size = max(0, block_max - block_min)
+        overflow = min(
+            LYRIC_ALLOWED_OVERFLOW_PX,
+            max(24, int(block_size * LYRIC_ALLOWED_OVERFLOW_RATIO)),
+        )
+        fit_min = -block_min - overflow
+        fit_max = canvas_size - block_max + overflow
+
+        if fit_min > fit_max:
+            centered = canvas_size / 2 - (block_min + block_max) / 2
+            return int(round(centered))
+
+        target_min = max(range_min, fit_min)
+        target_max = min(range_max, fit_max)
+        if target_min <= target_max:
+            lo = int(math.ceil(target_min))
+            hi = int(math.floor(target_max))
+            if lo <= hi:
+                return random.randint(lo, hi)
+            return int(round((target_min + target_max) / 2))
+
+        preferred = random.randint(int(range_min), int(range_max)) if range_min <= range_max else range_min
+        return int(round(clamp_value(preferred, fit_min, fit_max)))
+
     def place_randomly(self):
         sw = self.width()
         sh = self.height()
-        px_min = self.pos_x_min
-        px_max = self.pos_x_max
-        py_min = self.pos_y_min
-        py_max = self.pos_y_max
-        self.x = random.randint(int(sw * px_min / 100), int(sw * px_max / 100))
-        self.y = random.randint(int(sh * py_min / 100), int(sh * py_max / 100))
         self.angle = random.randint(self.angle_min, self.angle_max)
+        bounds = self._lyric_bounds()
+        px_min, px_max = sorted((self.pos_x_min, self.pos_x_max))
+        py_min, py_max = sorted((self.pos_y_min, self.pos_y_max))
+        x_min = int(sw * px_min / 100)
+        x_max = int(sw * px_max / 100)
+        y_min = int(sh * py_min / 100)
+        y_max = int(sh * py_max / 100)
+        self.x = self._bounded_origin(bounds.left(), bounds.right(), x_min, x_max, sw)
+        self.y = self._bounded_origin(bounds.top(), bounds.bottom(), y_min, y_max, sh)
         self.compute_perspective()
 
     def check_lyric_time(self):
